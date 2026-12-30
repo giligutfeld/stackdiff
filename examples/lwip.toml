@@ -1,0 +1,13 @@
+[[entry]]
+name = "ip4_input"
+budget = 1024
+[[entry]]
+name = "tcp_input"
+[[entry]]
+name = "tcp_write"
+[[entry]]
+name = "udp_sendto"
+[[entry]]
+name = "sys_check_timeouts"
+[[entry]]
+name = "ip6_input"

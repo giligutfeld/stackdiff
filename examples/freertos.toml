@@ -1,0 +1,23 @@
+[[entry]]
+name = "vTaskStartScheduler"
+[[entry]]
+name = "xTaskCreate"
+budget = 256
+[[entry]]
+name = "prvTimerTask"
+budget = 256
+[[entry]]
+name = "prvIdleTask"
+budget = 128
+[[entry]]
+name = "xQueueReceive"
+[[entry]]
+name = "xQueueGenericSend"
+[[entry]]
+name = "xPortSysTickHandler"
+overhead = 104
+[[entry]]
+name = "xPortPendSVHandler"
+
+[[entry]]
+name = "xTaskGenericNotifyWait"

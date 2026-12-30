@@ -8,6 +8,7 @@ from .analyze import Analysis
 from .build import load_build
 from .config import Config, load_config
 from .diff import compare
+from .library import suggest
 from .render import as_json, markdown
 
 
@@ -35,6 +36,11 @@ def _parser() -> argparse.ArgumentParser:
     roots = commands.add_parser("roots", help="list functions nobody calls: candidate entry points")
     roots.add_argument("build")
     roots.add_argument("-c", "--config", help="optional, for its assume and exclude settings")
+    library = commands.add_parser(
+        "library", help="measure C library functions a build uses and print [assume] entries for them")
+    library.add_argument("build")
+    library.add_argument("archives", nargs="+", metavar="ARCHIVE", help="libc.a, libgcc.a, ...")
+    library.add_argument("-c", "--config", help="optional, for its exclude setting")
     return parser
 
 
@@ -47,9 +53,13 @@ def main(argv: list[str] | None = None) -> int:
             rows = []
             for function in analysis.roots():
                 unknown = " + ?" if analysis._unknowns([function.id]) else ""
-                rows.append((analysis.best[function.id][0], unknown, function.label, function.location))
+                rows.append((analysis.best[function.id][0], unknown, function.label, function.path))
             for size, unknown, label, location in sorted(rows, key=lambda r: (-r[0], r[2])):
                 print(f"{size:6d}{unknown:4s}  {label}  {location}")
+            return 0
+        if args.command == "library":
+            config = load_config(args.config) if args.config else Config()
+            print(suggest(load_build(args.build, config.exclude), args.archives))
             return 0
         config = load_config(args.config)
         base, head = (args.base, args.head) if args.command == "diff" else (None, args.build)

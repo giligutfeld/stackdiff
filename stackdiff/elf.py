@@ -27,6 +27,8 @@ class Code:
     stack_reload: bool = False  # SP overwritten, normal only in a frame's epilogue
     stack_switch: bool = False
     indirect: bool = False
+    stray_jump: bool = False  # branches into the middle of other code
+    falls_into: str = ""  # symbol that execution runs into past the end
     calls: set[str] = field(default_factory=set)
     jumps: set[str] = field(default_factory=set)
 
@@ -109,8 +111,18 @@ def _track(known: _Constants, data: bytes, pos: int, h1: int, h2: int | None) ->
         literal(h2 & 0xFFF, h2 >> 12)
 
 
-def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> None:
-    pos, known = start, _Constants()
+def _ends_flow(h1: int, h2: int | None) -> bool:
+    if h2 is None:
+        return (h1 & 0xF800 == 0xE000 or h1 & 0xFF87 == 0x4700 or h1 & 0xFF00 == 0xBD00
+                or h1 & 0xFF87 == 0x4687 or h1 & 0xFF00 in (0xDE00, 0xBE00))
+    return ((h1 & 0xF800 == 0xF000 and h2 & 0xD000 == 0x9000) or h1 & 0xFFF0 == 0xE8D0
+            or (h1 & 0xFFD0 == 0xE890 and h2 & 0x8000 != 0)
+            or (h1 & 0xFF70 == 0xF850 and h2 >> 12 == 15))
+
+
+def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> bool:
+    """Record what the code does; returns whether it can run past its end."""
+    pos, known, open_end = start, _Constants(), True
 
     def adjust(amount: int | None) -> None:
         if amount is None:
@@ -139,6 +151,8 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> Non
             elif h1 & 0xF000 == 0xD000 and h1 >> 8 & 0xF < 14:
                 branch(pos, _signed(h1 & 0xFF, 8) * 2, False)
             _track(known, data, pos, h1, None)
+            if h1 not in (0xBF00, 0x46C0):  # padding
+                open_end = not _ends_flow(h1, None)
             pos += 2
             continue
         if pos + 4 > end:
@@ -171,7 +185,9 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> Non
             elif h2 & 0xD000 == 0x8000 and h1 >> 7 & 7 != 7:
                 branch(pos, _cond_branch(h1, h2), False)
         _track(known, data, pos, h1, h2)
+        open_end = not _ends_flow(h1, h2)
         pos += 4
+    return open_end
 
 
 def parse_object(data: bytes) -> ObjectFile | None:
@@ -270,16 +286,22 @@ def parse_object(data: bytes) -> ObjectFile | None:
                     if address < target < end or (target == address and not is_call):
                         return
                     names = absolute.get(origin + target, []) if result.linked else _at(entries, target)
+                    if not names and (before := [e for e in entries if e[0] <= target]):
+                        # Hand-written code shares tails: charge the function it lands in.
+                        names = [max(before)[2]]
+                    code.stray_jump |= not names
                     names = [_VENEER.sub(r"\1", n) for n in names]
                 (code.calls if is_call else code.jumps).update(names)
 
-            _scan(code, body, address, min(end, length), is_data, branch)
+            if _scan(code, body, address, min(end, length), is_data, branch) and end in groups:
+                code.falls_into = groups[end][0][2]
             names = [e[2] for e in groups[address]]
             for _, _, name, bind in groups[address]:
                 binding = {_LOCAL: "local", _WEAK: "weak"}.get(bind, "global")
                 result.functions[name] = Code(
                     name, binding, code.pushed, code.register_adjust, code.stack_reload,
-                    code.stack_switch, code.indirect, code.calls, code.jumps,
+                    code.stack_switch, code.indirect, code.stray_jump, code.falls_into,
+                    code.calls, code.jumps,
                 )
                 result.aliases[name] = [n for n in names if n != name]
 

@@ -1,0 +1,65 @@
+name: stackdiff
+description: Show how a pull request changes worst-case stack usage on Cortex-M, and why
+inputs:
+  base:
+    description: Build directory of the base commit (.ci, .su and .o files)
+    required: true
+  head:
+    description: Build directory of the pull request
+    required: true
+  config:
+    description: Path to stackdiff.toml
+    default: stackdiff.toml
+  comment:
+    description: Post the report as a pull request comment (needs pull-requests write permission)
+    default: "true"
+  token:
+    description: Token used for the comment
+    default: ${{ github.token }}
+outputs:
+  json:
+    description: Path of the JSON report
+    value: ${{ steps.run.outputs.json }}
+  markdown:
+    description: Path of the Markdown report
+    value: ${{ steps.run.outputs.markdown }}
+  failed:
+    description: "true when the policy was violated"
+    value: ${{ steps.run.outputs.failed }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - id: run
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+        BASE: ${{ inputs.base }}
+        HEAD: ${{ inputs.head }}
+        CONFIG: ${{ inputs.config }}
+      run: |
+        status=0
+        python -P -m stackdiff diff "$BASE" "$HEAD" -c "$CONFIG" \
+          --markdown "$RUNNER_TEMP/stackdiff.md" --json "$RUNNER_TEMP/stackdiff.json" || status=$?
+        if [ "$status" -gt 1 ]; then exit "$status"; fi
+        cat "$RUNNER_TEMP/stackdiff.md" >> "$GITHUB_STEP_SUMMARY"
+        {
+          echo "markdown=$RUNNER_TEMP/stackdiff.md"
+          echo "json=$RUNNER_TEMP/stackdiff.json"
+          if [ "$status" -eq 1 ]; then echo "failed=true"; else echo "failed=false"; fi
+        } >> "$GITHUB_OUTPUT"
+    - if: inputs.comment == 'true' && github.event.pull_request.number
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        NUMBER: ${{ github.event.pull_request.number }}
+        REPORT: ${{ steps.run.outputs.markdown }}
+      run: bash "$GITHUB_ACTION_PATH/comment.sh"
+    - if: steps.run.outputs.failed == 'true'
+      shell: bash
+      run: |
+        echo "::error::Stack usage violates the policy; see the stackdiff report"
+        exit 1

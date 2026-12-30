@@ -1,0 +1,116 @@
+# stackdiff
+
+Shows how a change affects worst-case stack usage on Cortex-M, and which call chain is responsible.
+It compares two GCC builds and writes Markdown and JSON. No runtime dependencies; needs Python 3.11+.
+
+| Entry point | Base | Head | Change | Budget | |
+|---|--:|--:|--:|--:|---|
+| `lfs_mount` | 312 + ? | 384 + ? | +72 | 1024 | 🔺 grew |
+
+## Use
+
+Build both versions with GCC 10 or newer and keep the object files next to the compiler's output:
+
+```sh
+arm-none-eabi-gcc ... -fstack-usage -fcallgraph-info=su -c file.c
+```
+
+```sh
+pip install .
+stackdiff roots build                          # list candidate entry points
+stackdiff report build -c stackdiff.toml       # one build
+stackdiff diff base head -c stackdiff.toml --markdown report.md --json report.json
+```
+
+Exit codes: 0 fine, 1 policy violated, 2 unusable input.
+
+## Configuration
+
+```toml
+exclude = ["tests/*"]    # build files to skip
+
+[[entry]]
+name = "main"            # or "file.c:name" when a static name is not unique
+budget = 2048
+
+[[entry]]
+name = "UART_IRQHandler"
+budget = 512
+overhead = 32            # exception frame: 32 bytes, 104 with FPU state; add 4 for alignment
+
+[assume."dispatch"]
+calls = ["on_rx", "on_tx"]   # possible targets of its function pointers
+[assume."walk_tree"]
+recursion = 8                # maximum depth
+[assume."memcpy"]
+stack = 20                   # total for the function and everything it calls
+[assume."format"]
+frame = 128                  # own frame only (alloca, VLA, inline assembly)
+
+[policy]
+fail_on = ["budget"]     # any of "budget", "growth", "unknown"
+growth_bytes = 0         # growth tolerated by "growth"
+```
+
+An entry point that disappears always fails.
+
+## What `+ ?` means
+
+The number covers the code whose stack use is known. `+ ?` says that something reachable is not known, so
+being under budget is **not proven**. Each unknown is listed with the path that reaches it:
+
+| Unknown | Resolve with |
+|---|---|
+| recursion | `recursion` |
+| function pointer | `calls` |
+| dynamic allocation | `frame` |
+| assembly | `stack` or `frame` |
+| no stack data (libraries, assembly files) | `stack` |
+| ambiguous or unverified | keep the `.o` files; for LTO, the linked ELF |
+
+Assumptions are trusted, not checked. `stackdiff library BUILD LIB.a...` suggests values for library
+functions, estimated from their machine code. It does not detect pushes inside loops, so review them.
+
+GCC reports inline and naked assembly as 0 bytes. stackdiff finds it by comparing the instructions that move
+SP with the frame GCC declared, which is why it needs the object files.
+
+## GitHub Action
+
+```yaml
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  stack:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: head }
+      - uses: actions/checkout@v4
+        with: { path: base, ref: "${{ github.event.pull_request.base.sha }}" }
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+      - run: make -C base && make -C head     # with the two flags above
+      - uses: OWNER/stackdiff@main            # wherever you publish this repository
+        with:
+          base: base/build
+          head: head/build
+          config: head/stackdiff.toml
+```
+
+It keeps one comment per pull request up to date and also writes the job summary. Pull requests from forks have
+a read-only token, so they only get the summary. Build both sides with the same compiler.
+
+## Limits
+
+- Interrupts are separate entry points. Nesting is not added to the interrupted code's stack.
+- Every path in the call graph counts, including ones that cannot happen at run time.
+- Thumb code from GCC only. Callback targets are never guessed.
+- With LTO, functions sharing a name in the linked image cannot be checked for assembly.
+
+## Validation
+
+- `python -m unittest discover -s tests`: hand-computed cases.
+- `python tests/fuzz.py 200`: random programs run in QEMU; measured stack must never exceed the prediction.
+- `python tests/library_check.py`: library estimates against measured use.
+- `tools/history.py`: replays a project's history; configurations are in `examples/`.

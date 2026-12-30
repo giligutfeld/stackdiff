@@ -43,7 +43,10 @@ def _finding(finding: Finding) -> str:
     if unknown.detail:
         text += f" ({_code(unknown.detail)})"
     if len(finding.path) > 1:
-        text += " via " + " → ".join(_code(p) for p in finding.path[:-1])
+        path = [_code(p) for p in finding.path[:-1]]
+        if len(path) > 4:
+            path[2:-1] = ["…"]
+        text += " via " + " → ".join(path)
     return text
 
 
@@ -62,18 +65,24 @@ def _section(item: EntryDiff) -> list[str]:
     lines = [f"### {_code(item.entry.name)}", ""]
     lines += [f"- ❌ {problem}" for problem in item.problems]
     for cause in item.causes:
-        if cause.before is None:
+        if cause.replaces:
+            what = f"({cause.after} bytes) took the place of {_code(cause.replaces)}, same size"
+        elif cause.before is None:
             what = f"joined the deepest chain ({cause.after} bytes)"
         elif cause.after is None:
             what = f"left the deepest chain ({cause.before} bytes)"
         else:
             what = f"{cause.before} → {cause.after} bytes"
-        lines.append(f"- {cause.delta:+d}: {_code(cause.label)} {what}")
+        change = f"{cause.delta:+d}" if cause.delta else "0"
+        lines.append(f"- {change}: {_code(cause.label)} {what}")
     lines += [f"- ❔ New unknown: {_finding(f)}" for f in item.new_unknowns[:10]]
     if len(item.new_unknowns) > 10:
         lines.append(f"- … and {len(item.new_unknowns) - 10} more new unknowns")
     if item.resolved_unknowns:
         lines.append(f"- {len(item.resolved_unknowns)} unknown(s) no longer present")
+    if item.moved_unknowns:
+        names = ", ".join(_code(f.unknown.function) for f in item.moved_unknowns[:5])
+        lines.append(f"- {len(item.moved_unknowns)} existing unknown(s) now reported in {names}")
     if item.head:
         before = None
         if item.base:
@@ -120,17 +129,28 @@ def markdown(report: Report) -> str:
                   "so staying within budget is not proven.", ""]
     for item in interesting:
         lines += _section(item)
-    unknown = [(e, e.head.unknowns) for e in report.entries if e.head and e.head.unknowns]
-    if unknown:
-        count = len({(f.unknown.kind, f.unknown.function) for _, found in unknown for f in found})
-        lines += [f"<details><summary>All unknowns ({count})</summary>", ""]
-        for item, found in unknown:
-            lines += [f"**{_code(item.entry.name)}**", ""]
-            lines += [f"- {_finding(f)}" for f in found[:30]]
-            if len(found) > 30:
-                lines.append(f"- … and {len(found) - 30} more")
-            lines.append("")
-        lines += ["</details>", ""]
+    if report.uncovered:
+        lines += [f"<details><summary>{len(report.uncovered)} grown frame(s) outside every entry point"
+                  "</summary>", ""]
+        lines += [f"- {c.delta:+d}: {_code(c.label)} {c.before} → {c.after} bytes ({_code(c.location)})"
+                  for c in report.uncovered[:20]]
+        if len(report.uncovered) > 20:
+            lines.append(f"- … and {len(report.uncovered) - 20} more")
+        lines += ["", "</details>", ""]
+    grouped: dict[tuple[str, str], tuple[Finding, list[str]]] = {}
+    for item in report.entries:
+        for found in item.head.unknowns if item.head else ():
+            key = found.unknown.kind, found.unknown.function
+            grouped.setdefault(key, (found, []))[1].append(item.entry.name)
+    if grouped:
+        lines += [f"<details><summary>All unknowns ({len(grouped)})</summary>", "",
+                  "| Unknown | Entry points |", "|---|---|"]
+        for found, names in list(grouped.values())[:60]:
+            where = ", ".join(_code(n) for n in names[:4]) + (f" +{len(names) - 4}" if len(names) > 4 else "")
+            lines.append(f"| {_finding(found)} | {where} |")
+        if len(grouped) > 60:
+            lines += ["", f"… and {len(grouped) - 60} more"]
+        lines += ["", "</details>", ""]
     if report.warnings:
         lines += ["<details><summary>Warnings</summary>", ""]
         lines += [f"- {w}" for w in report.warnings[:30]] + ["", "</details>", ""]
@@ -167,6 +187,10 @@ def as_json(report: Report) -> dict:
         "schema": 1,
         "failed": report.failed,
         "warnings": report.warnings,
+        "uncovered_growth": [
+            {"function": c.label, "location": c.location, "before": c.before, "after": c.after}
+            for c in report.uncovered
+        ],
         "entries": [
             {
                 "name": e.entry.name,
@@ -178,9 +202,10 @@ def as_json(report: Report) -> dict:
                 "head": _depth_json(e.head),
                 "causes": [
                     {"function": c.label, "location": c.location, "before": c.before,
-                     "after": c.after, "delta": c.delta}
+                     "after": c.after, "delta": c.delta, "replaces": c.replaces or None}
                     for c in e.causes
                 ],
+                "moved_unknowns": [_finding_json(f) for f in e.moved_unknowns],
                 "new_unknowns": [_finding_json(f) for f in e.new_unknowns],
             }
             for e in report.entries

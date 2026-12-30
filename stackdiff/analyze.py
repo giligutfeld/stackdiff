@@ -22,6 +22,8 @@ class Step:
 class Finding:
     unknown: Unknown
     path: list[str]
+    file: str
+    sites: set[str]
 
 
 @dataclass
@@ -196,7 +198,7 @@ class Analysis:
 
     def _step(self, identity: str, size: int, tail: bool) -> Step:
         function = self.build.functions[identity]
-        return Step(function.key, function.label, function.location, size, tail)
+        return Step(function.key, function.label, function.path, size, tail)
 
     def _unknowns(self, roots: list[str]) -> list[Finding]:
         functions = self.build.functions
@@ -213,12 +215,25 @@ class Analysis:
                     while at is not None:
                         path.append(functions[at].label)
                         at = parent[at]
-                    found[unknown.kind, unknown.function] = Finding(unknown, path[::-1])
+                    found[unknown.kind, unknown.function] = Finding(
+                        unknown, path[::-1], functions[identity].file, set())
+                found[unknown.kind, unknown.function].sites.add(unknown.detail)
             for edge in functions[identity].edges:
                 if edge.target not in parent:
                     parent[edge.target] = identity
                     queue.append(edge.target)
         return sorted(found.values(), key=lambda f: f.unknown)
+
+    def reached(self, names: list[str]) -> set[str]:
+        """Keys of every function reachable from the named entry points."""
+        queue = [f.id for name in names for f in self.build.find(name)]
+        seen = set(queue)
+        for identity in queue:
+            for edge in self.build.functions[identity].edges:
+                if edge.target not in seen:
+                    seen.add(edge.target)
+                    queue.append(edge.target)
+        return {self.build.functions[i].key for i in seen}
 
     def roots(self) -> list[Function]:
         called = {e.target for f in self.build.functions.values() for e in f.edges if e.target != f.id}

@@ -1,0 +1,14 @@
+[[entry]]
+name = "lfs_mount"
+budget = 1024
+[[entry]]
+name = "lfs_file_open"
+budget = 1536
+[[entry]]
+name = "lfs_file_write"
+budget = 1024
+[[entry]]
+name = "lfs_file_read"
+[[entry]]
+name = "lfs_rename"
+budget = 1536

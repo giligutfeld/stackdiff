@@ -15,6 +15,7 @@ class Cause:
     location: str
     before: int | None  # None: not on the deepest chain
     after: int | None
+    replaces: str = ""  # function of equal size that left the chain, usually a rename
 
     @property
     def delta(self) -> int:
@@ -29,6 +30,7 @@ class EntryDiff:
     causes: list[Cause] = field(default_factory=list)
     new_unknowns: list[Finding] = field(default_factory=list)
     resolved_unknowns: list[Finding] = field(default_factory=list)
+    moved_unknowns: list[Finding] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -58,6 +60,7 @@ class EntryDiff:
 class Report:
     entries: list[EntryDiff]
     warnings: list[str]
+    uncovered: list[Cause] = field(default_factory=list)
     single: bool = False
 
     @property
@@ -78,11 +81,62 @@ def _causes(base: Depth, head: Depth) -> list[Cause]:
         for key, step in info.items()
         if before.get(key, 0) != after.get(key, 0)
     ]
-    return sorted(causes, key=lambda c: (-c.delta, c.label))
+    causes.sort(key=lambda c: (-c.delta, c.label))
+    for joined in [c for c in causes if c.before is None]:
+        for left in causes:
+            if left.after is None and left.before == joined.after:
+                joined.before, joined.replaces = left.before, left.label
+                causes.remove(left)
+                break
+    return causes
 
 
 def _identity(finding: Finding) -> tuple[str, str]:
     return finding.unknown.kind, finding.unknown.function
+
+
+def _split_unknowns(before: Depth, after: Depth) -> tuple[list, list, list]:
+    """Classify unknowns as new, gone, or merely moved.
+
+    Inlining and renaming change which function an unknown is reported in. An
+    unknown under a new name is only new when its file has more of that kind.
+    """
+    old = {_identity(f) for f in before.unknowns}
+    current = {_identity(f) for f in after.unknowns}
+
+    def tally(depth: Depth) -> Counter:
+        count, seen = Counter(), set()
+        for finding in depth.unknowns:
+            group = finding.unknown.kind, finding.file
+            items = finding.sites if finding.unknown.kind == "indirect" else {finding.unknown.function}
+            count[group] += len({(group, i) for i in items} - seen)
+            seen |= {(group, i) for i in items}
+        return count
+
+    was, now = tally(before), tally(after)
+    fresh, moved = [], []
+    for finding in after.unknowns:
+        if _identity(finding) not in old:
+            group = finding.unknown.kind, finding.file
+            same = finding.unknown.kind != "external" and now[group] <= was[group]
+            (moved if same else fresh).append(finding)
+    gone = [f for f in before.unknowns if _identity(f) not in current]
+    return fresh, gone[len(moved):], moved
+
+
+def _uncovered(base: Analysis, head: Analysis, names: list[str]) -> list[Cause]:
+    """Frames that changed in code no entry point reaches."""
+    before, after = {}, {}
+    for frames, analysis in ((before, base), (after, head)):
+        for function in analysis.build.functions.values():
+            frames[function.key] = max(function.frame, frames.get(function.key, (0,))[0]), function
+    reached = head.reached(names)
+    changed = [
+        Cause(function.label, function.path, before[key][0], frame)
+        for key, (frame, function) in after.items()
+        if key in before and key not in reached and frame > before[key][0]
+    ]
+    return sorted(changed, key=lambda c: (-c.delta, c.label))
 
 
 def compare(base_dir, head_dir, config: Config) -> Report:
@@ -109,10 +163,8 @@ def compare(base_dir, head_dir, config: Config) -> Report:
         result = EntryDiff(entry, before, after)
         if before and after:
             result.causes = _causes(before, after)
-            old = {_identity(f) for f in before.unknowns}
-            new = {_identity(f) for f in after.unknowns}
-            result.new_unknowns = [f for f in after.unknowns if _identity(f) not in old]
-            result.resolved_unknowns = [f for f in before.unknowns if _identity(f) not in new]
+            (result.new_unknowns, result.resolved_unknowns,
+             result.moved_unknowns) = _split_unknowns(before, after)
         if after is None:
             result.problems.append("entry point disappeared, so its budget is no longer checked")
         if result.over_budget and "budget" in config.fail_on:
@@ -122,4 +174,5 @@ def compare(base_dir, head_dir, config: Config) -> Report:
         if "unknown" in config.fail_on and (result.new_unknowns or (base is None and after.unknowns)):
             result.problems.append("has unknown stack usage")
         results.append(result)
-    return Report(results, warnings, base is None)
+    uncovered = _uncovered(base, head, [e.name for e in config.entries]) if base else []
+    return Report(results, warnings, uncovered, base is None)

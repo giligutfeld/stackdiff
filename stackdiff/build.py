@@ -13,6 +13,28 @@ from .elf import ObjectFile, parse_object
 _CLONE = re.compile(r"\.(constprop|isra|part|lto_priv|localalias|cold)(\.\d+)?$")
 
 
+def strip_clone(name: str) -> str:
+    """Drop the suffixes GCC adds when it specialises a function."""
+    while (shorter := _CLONE.sub("", name)) != name:
+        name = shorter
+    return name
+
+
+def _shorten_paths(functions: dict[str, "Function"]) -> None:
+    """Make locations relative to the source tree, which differs between two checkouts."""
+    folders = {
+        f.location.rpartition("/")[0] for f in functions.values()
+        if f.location.startswith("/") and not re.match(r"/usr/|.*/arm-none-eabi/", f.location)
+    }
+    common = os.path.commonpath(folders) if folders else ""
+    prefix = common + "/" if len(common) > 1 else ""
+    for function in functions.values():
+        function.path = function.location.removeprefix(prefix)
+        function.unknowns = {
+            Unknown(u.kind, u.function, u.detail.removeprefix(prefix)) for u in function.unknowns
+        }
+
+
 @dataclass(frozen=True, order=True)
 class Unknown:
     kind: str  # recursion, indirect, dynamic, assembly, external, ambiguous, unverified
@@ -37,6 +59,7 @@ class Function:
     binding: str | None  # None when no object file was available to tell
     edges: list[Edge] = field(default_factory=list)
     unknowns: set[Unknown] = field(default_factory=set)
+    path: str = ""  # location relative to the source tree
     total: int | None = None  # user-supplied depth that replaces the analysis
 
     @property
@@ -46,10 +69,7 @@ class Function:
 
     @property
     def base_name(self) -> str:
-        name = self.name
-        while (shorter := _CLONE.sub("", name)) != name:
-            name = shorter
-        return name
+        return strip_clone(self.name)
 
     @property
     def key(self) -> str:
@@ -204,23 +224,24 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                     su = path.with_suffix(".su")
                     usage = parse_su(su.read_text("utf-8", "replace")) if su.exists() else {}
                 frame, qualifier = usage.get(node.location, (None, ""))
+            label = strip_clone(node.label)
             function = Function(
-                f"{unit_name}::{node.title}", name, node.label, node.location, frame or 0, binding
+                f"{unit_name}::{node.title}", name, label, node.location, frame or 0, binding
             )
             if frame is None:
-                function.unknowns.add(Unknown("external", node.label, "no stack data from compiler"))
+                function.unknowns.add(Unknown("external", label, "no stack data from compiler"))
             elif "dynamic" in qualifier and "bounded" not in qualifier:
-                function.unknowns.add(Unknown("dynamic", node.label))
+                function.unknowns.add(Unknown("dynamic", label))
             elif code:
                 if code.pushed > function.frame:
                     detail = f"code moves SP by {code.pushed}, compiler reports {function.frame}"
-                    function.unknowns.add(Unknown("assembly", node.label, detail))
+                    function.unknowns.add(Unknown("assembly", label, detail))
                 elif code.register_adjust or (code.stack_reload and function.frame == 0):
-                    function.unknowns.add(Unknown("assembly", node.label, "SP set from a register"))
+                    function.unknowns.add(Unknown("assembly", label, "SP set from a register"))
             if obj is None:
                 function.unknowns.add(Unknown("unverified", "build", "no object file to check for assembly"))
             if code and code.stack_switch:
-                function.unknowns.add(Unknown("assembly", node.label, "accesses MSP/PSP"))
+                function.unknowns.add(Unknown("assembly", label, "accesses MSP/PSP"))
             define(function, unit_name, name, binding)
             for alias in obj.aliases[name] if code else ():
                 if alias not in defined:
@@ -320,4 +341,5 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
             f"{unmatched} of {len(ci_files)} .ci files have no matching object file; inline "
             "assembly, naked functions and tail calls in them were not checked"
         )
+    _shorten_paths(functions)
     return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files))
