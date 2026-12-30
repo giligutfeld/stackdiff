@@ -29,12 +29,17 @@ class Unit:
     bad_lines: list[str] = field(default_factory=list)
 
 
+def _symbol(title: str) -> str:
+    """GCC marks names set with asm("name") by a star the symbol table does not have."""
+    return title.replace(":*", ":").removeprefix("*")
+
+
 def parse_ci(text: str) -> Unit:
     unit = Unit()
     for line in text.splitlines():
         line = line.strip()
         if match := _NODE.match(line):
-            title, label, external = match.groups()
+            title, label, external = _symbol(match[1]), match[2], match[3]
             parts = label.split("\\n")
             node = Node(title, parts[0], parts[1] if len(parts) > 1 else "", not external)
             for part in parts[2:]:
@@ -45,7 +50,7 @@ def parse_ci(text: str) -> Unit:
             if known is None or (node.defined and not known.defined):
                 unit.nodes[title] = node
         elif match := _EDGE.match(line):
-            unit.edges.append((match[1], match[2], match[3] or ""))
+            unit.edges.append((_symbol(match[1]), _symbol(match[2]), match[3] or ""))
         elif line and line != "}" and not line.startswith("graph:"):
             unit.bad_lines.append(line)
     return unit

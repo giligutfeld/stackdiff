@@ -8,7 +8,7 @@ scan its Thumb code for exactly those facts.
 import re
 import struct
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 _CALL, _JUMPS = 10, {30, 51, 102, 103}  # R_ARM_THM_CALL, R_ARM_THM_JUMP*
 _COLD = re.compile(r"\.cold(\.\d+)?$")
@@ -24,13 +24,23 @@ class Code:
     binding: str  # "local", "global" or "weak"
     pushed: int = 0
     register_adjust: bool = False  # SP moved by an amount we could not resolve
-    stack_reload: bool = False  # SP overwritten, normal only in a frame's epilogue
+    realign: int = 0  # most that rounding SP down can add
     stack_switch: bool = False
     indirect: bool = False
     stray_jump: bool = False  # branches into the middle of other code
-    falls_into: str = ""  # symbol that execution runs into past the end
+    open_end: bool = False  # execution can run past the end
+    ends_in_call: bool = False  # ... if this last call returns
+    falls_into: str = ""  # symbol that follows an open end
     calls: set[str] = field(default_factory=set)
     jumps: set[str] = field(default_factory=set)
+
+    @property
+    def runs_on(self) -> bool:
+        """Whether execution continues into whatever follows.
+
+        Compilers end a function in a call only if it does not return, and save LR first.
+        """
+        return self.open_end and not (self.ends_in_call and self.pushed)
 
 
 @dataclass
@@ -64,129 +74,306 @@ def _cond_branch(h1: int, h2: int) -> int:
     return _signed(s << 20 | j2 << 19 | j1 << 18 | (h1 & 0x3F) << 12 | (h2 & 0x7FF) << 1, 21)
 
 
-class _Constants:
-    """Short-lived register constants, enough for 'ldr r3, =-520; add sp, r3'."""
-
-    WINDOW = 8
+class _Registers:
+    """What registers are known to hold, enough to follow how compilers move SP."""
 
     def __init__(self):
-        self.values: dict[int, tuple[int, int]] = {}
-        self.clock = 0
+        self.values: dict[int, int] = {}
+        self.table: set[int] = set()  # loaded from a constant table by index: a switch
+        self.indexed: set[int] = set()  # address of an entry in such a table
+        self.near: set[int] = set()  # address in the function itself
+        self.stack: set[int] = set()  # copy of SP
+        self.aligned: set[int] = set()  # copy of SP rounded down to 8
+        self.popped: set[int] = set()  # loaded from the stack
 
-    def set(self, register: int, value: int) -> None:
-        self.values[register] = value & 0xFFFFFFFF, self.clock
+    def _kinds(self):
+        return self.table, self.indexed, self.near, self.stack, self.aligned, self.popped
 
-    def get(self, register: int) -> int | None:
-        value, when = self.values.get(register, (0, -self.WINDOW - 1))
-        return value if self.clock - when <= self.WINDOW else None
+    def forget(self) -> None:
+        self.values.clear()
+        for kind in self._kinds():
+            kind.clear()
+
+    def step(self, data: bytes, pos: int, h1: int, h2: int | None) -> None:
+        """Apply one instruction. Every register it may write loses its old value."""
+        new = _constant(self.values, data, pos, h1, h2)
+        low, first, second = h1 & 7, h1 >> 3 & 7, h1 >> 6 & 7
+        gains = []
+        if h2 is None:
+            one_constant = len({first, second} & set(self.values)) == 1
+            if h1 & 0xFE00 == 0x1800 and one_constant:
+                gains.append((self.indexed, low))
+            elif (h1 & 0xFE00 == 0x5800 and one_constant) or (h1 & 0xFFC0 == 0x6800 and first in self.indexed):
+                gains.append((self.table, low))
+            elif h1 & 0xF800 == 0xA000:
+                gains.append((self.near, h1 >> 8 & 7))
+            elif h1 & 0xFF78 == 0x4668:
+                gains.append((self.stack, low | h1 >> 4 & 8))
+            elif h1 & 0xFE00 == 0xBC00:
+                gains += [(self.popped, i) for i in range(8) if h1 >> i & 1]
+        elif h1 == 0xF20F and h2 & 0x8000 == 0:
+            gains.append((self.near, h2 >> 8 & 0xF))
+        elif h1 & 0xFFF0 == 0xF020 and h2 & 0xF0FF == 0x0007 and h1 & 0xF in self.stack:
+            gains.append((self.aligned, h2 >> 8 & 0xF))
+        elif h1 == 0xE8BD:
+            gains += [(self.popped, i) for i in range(13) if h2 >> i & 1]
+        for register in _written(h1, h2):
+            self.values.pop(register, None)
+            for kind in self._kinds():
+                kind.discard(register)
+        if new:
+            self.values[new[0]] = new[1] & 0xFFFFFFFF
+        for kind, register in gains:
+            kind.add(register)
 
 
-def _track(known: _Constants, data: bytes, pos: int, h1: int, h2: int | None) -> None:
-    def literal(offset: int, register: int) -> None:
+def _frame_pointer(instructions: list) -> int | None:
+    """Position from which r7 only ever holds an SP already in use, or something above it."""
+    established = None
+    for pos, h1, h2 in instructions:
+        if 7 not in _written(h1, h2):
+            continue
+        if h2 is None:
+            copies = h1 & 0xFF00 == 0xAF00 or h1 == 0x466F  # add r7, sp, #n; mov r7, sp
+            keeps = h1 & 0xFF00 in (0x3700, 0xBC00, 0xBD00)  # adds r7, #n; pop
+        else:
+            adds = h1 & 0xFBE0 in (0xF100, 0xF200) and h2 & 0x8F00 == 0x0700 and (
+                h1 & 0xFBE0 == 0xF200 or not _expand_imm(_imm12(h1, h2)) >> 31)
+            copies = adds and h1 & 0xF == 13
+            keeps = adds and h1 & 0xF == 7 or h1 == 0xE8BD or (h1, h2) == (0xF85D, 0x7B04)
+        if copies and established is None:
+            established = pos
+        elif not copies and not keeps and established is not None:
+            return None
+    return established
+
+
+def _written(h1: int, h2: int | None) -> set[int]:
+    """Registers an instruction may write; for wide ones sometimes a superset."""
+    if h2 is not None:
+        base, first, second = h1 & 0xF, h2 >> 12, h2 >> 8 & 0xF
+        load, writeback = h1 & 0x10, h1 & 0x20
+        if h1 & 0xF800 == 0xF000 and h2 & 0x8000:
+            if h1 & 0xFFF0 == 0xF3E0:  # mrs
+                return {second}
+            return {0, 1, 2, 3, 12, 14} if h2 & 0x5000 == 0x5000 else set()
+        if h1 & 0xFE00 == 0xEA00 or h1 & 0xF800 == 0xF000:  # data processing
+            return {second}
+        if h1 & 0xFE00 == 0xFA00:  # register shifts, extends, multiplies
+            return {first, second} if h1 & 0xFF80 == 0xFB80 else {second}
+        if h1 & 0xFE00 == 0xF800:  # single load or store
+            return ({first} if load else set()) | ({base} if h1 & 0x80 == 0 and h2 & 0x0900 == 0x0900 else set())
+        if h1 & 0xFE40 == 0xE800:  # multiple load or store
+            return ({i for i in range(16) if h2 >> i & 1} if load else set()) | ({base} if writeback else set())
+        if h1 & 0xFE40 == 0xE840:
+            if h1 & 0x0120 == 0:  # exclusive access, table branch
+                return {first, second, h2 & 0xF}
+            return ({first, second} if load else set()) | ({base} if writeback else set())
+        if h1 & 0xEE00 == 0xEC00:  # coprocessor load, store or two-register move
+            if h1 & 0x01E0 == 0x0040:
+                return {first, base} if load else set()
+            return {base} if writeback else set()
+        if h1 & 0xEF00 == 0xEE00:  # coprocessor register move
+            return {first} if load and h2 & 0x10 else set()
+        return {base, first, second, h2 & 0xF}
+    low, middle, group = h1 & 7, h1 >> 8 & 7, h1 >> 12
+    if group < 2:
+        return {low}
+    if group < 4:
+        return set() if h1 & 0xF800 == 0x2800 else {middle}
+    if h1 & 0xFC00 == 0x4000:
+        return set() if h1 >> 6 & 0xF in (8, 10, 11) else {low}
+    if h1 & 0xFC00 == 0x4400:
+        if h1 & 0xFF00 == 0x4700:
+            return {0, 1, 2, 3, 12, 14} if h1 & 0x80 else set()
+        return set() if h1 & 0xFF00 == 0x4500 else {low | h1 >> 4 & 8}
+    if h1 & 0xF800 == 0x4800 or group == 10:
+        return {middle}
+    if group == 5:
+        return {low} if h1 >> 9 & 7 >= 3 else set()
+    if group in (6, 7, 8):
+        return {low} if h1 & 0x800 else set()
+    if group == 9:
+        return {middle} if h1 & 0x800 else set()
+    if group == 12:
+        return {middle} | ({i for i in range(8) if h1 >> i & 1} if h1 & 0x800 else set())
+    if h1 & 0xFF00 in (0xB200, 0xBA00):
+        return {low}
+    if h1 & 0xFE00 == 0xBC00:
+        return {i for i in range(8) if h1 >> i & 1}
+    return set()
+
+
+def _constant(values: dict, data: bytes, pos: int, h1: int, h2: int | None) -> tuple[int, int] | None:
+    def literal(offset: int, register: int):
         where = (pos + 4 & ~3) + offset
         if 0 <= where <= len(data) - 4:
-            known.set(register, struct.unpack_from("<I", data, where)[0])
+            return register, struct.unpack_from("<I", data, where)[0]
+        return None
 
-    known.clock += 1
     if h2 is None:
-        low, source = h1 & 7, h1 >> 3 & 7
+        low, source = h1 & 7, values.get(h1 >> 3 & 7)
         if h1 & 0xF800 == 0x4800:
-            literal((h1 & 0xFF) * 4, h1 >> 8 & 7)
-        elif h1 & 0xF800 == 0x2000:
-            known.set(h1 >> 8 & 7, h1 & 0xFF)
-        elif h1 & 0xF800 == 0 and (value := known.get(source)) is not None:
-            known.set(low, value << (h1 >> 6 & 0x1F))
-        elif h1 & 0xFFC0 == 0x4240 and (value := known.get(source)) is not None:
-            known.set(low, -value)
-        return
+            return literal((h1 & 0xFF) * 4, h1 >> 8 & 7)
+        if h1 & 0xF800 == 0x2000:
+            return h1 >> 8 & 7, h1 & 0xFF
+        if h1 & 0xF800 == 0 and source is not None:
+            return low, source << (h1 >> 6 & 0x1F)
+        if h1 & 0xFFC0 == 0x4240 and source is not None:
+            return low, -source
+        return None
     register = h2 >> 8 & 0xF
-    imm12 = (h1 >> 10 & 1) << 11 | (h2 >> 12 & 7) << 8 | h2 & 0xFF
+    imm12 = _imm12(h1, h2)
     if h1 & 0xFBEF == 0xF04F and not h2 & 0x8000:
-        known.set(register, _expand_imm(imm12))
-    elif h1 & 0xFBF0 == 0xF240 and not h2 & 0x8000:
-        known.set(register, (h1 & 0xF) << 12 | imm12)
-    elif h1 & 0xFBF0 == 0xF2C0 and not h2 & 0x8000 and (value := known.get(register)) is not None:
-        known.set(register, value & 0xFFFF | ((h1 & 0xF) << 12 | imm12) << 16)
-    elif h1 == 0xF8DF:
-        literal(h2 & 0xFFF, h2 >> 12)
+        return register, _expand_imm(imm12)
+    if h1 & 0xFBEF == 0xF06F and not h2 & 0x8000:
+        return register, ~_expand_imm(imm12)
+    if h1 & 0xFBF0 == 0xF240 and not h2 & 0x8000:
+        return register, (h1 & 0xF) << 12 | imm12
+    if h1 & 0xFBF0 == 0xF2C0 and not h2 & 0x8000 and register in values:
+        return register, values[register] & 0xFFFF | ((h1 & 0xF) << 12 | imm12) << 16
+    if h1 == 0xF8DF:
+        return literal(h2 & 0xFFF, h2 >> 12)
+    return None
+
+
+def _imm12(h1: int, h2: int) -> int:
+    return (h1 >> 10 & 1) << 11 | (h2 >> 12 & 7) << 8 | h2 & 0xFF
 
 
 def _ends_flow(h1: int, h2: int | None) -> bool:
     if h2 is None:
         return (h1 & 0xF800 == 0xE000 or h1 & 0xFF87 == 0x4700 or h1 & 0xFF00 == 0xBD00
-                or h1 & 0xFF87 == 0x4687 or h1 & 0xFF00 in (0xDE00, 0xBE00))
-    return ((h1 & 0xF800 == 0xF000 and h2 & 0xD000 == 0x9000) or h1 & 0xFFF0 == 0xE8D0
-            or (h1 & 0xFFD0 == 0xE890 and h2 & 0x8000 != 0)
+                or h1 & 0xFF87 in (0x4687, 0x4487) or h1 & 0xFF00 in (0xDE00, 0xBE00))
+    return ((h1 & 0xF800 == 0xF000 and h2 & 0xD000 == 0x9000)
+            or (h1 & 0xFFF0 == 0xE8D0 and h2 & 0xFFE0 == 0xF000)
+            or (h1 & 0xFE50 == 0xE810 and h2 & 0x8000 != 0)
             or (h1 & 0xFF70 == 0xF850 and h2 >> 12 == 15))
 
 
 def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> bool:
     """Record what the code does; returns whether it can run past its end."""
-    pos, known, open_end = start, _Constants(), True
+    labels: set[int] = set()
+    instructions = []
+    pos = start
+    while pos + 2 <= end:
+        if is_data(pos):
+            pos += 2
+            continue
+        h1, h2 = struct.unpack_from("<H", data, pos)[0], None
+        if h1 >> 11 >= 0x1D:
+            if pos + 4 > end:
+                break
+            h2 = struct.unpack_from("<H", data, pos + 2)[0]
+        instructions.append((pos, h1, h2))
+        distance = is_call = None
+        if h2 is None:
+            if h1 & 0xF800 == 0xE000:
+                distance = _signed(h1 & 0x7FF, 11) * 2
+            elif h1 & 0xF000 == 0xD000 and h1 >> 8 & 0xF < 14:
+                distance = _signed(h1 & 0xFF, 8) * 2
+            elif h1 & 0xF500 == 0xB100:
+                labels.add(pos + 4 + ((h1 >> 9 & 1) << 6 | (h1 >> 3 & 0x1F) << 1))
+        elif h1 & 0xF800 == 0xF000 and h2 & 0x8000:
+            if h2 & 0x5000:
+                distance, is_call = _long_branch(h1, h2), h2 & 0x5000 == 0x5000
+                distance = distance if h2 & 0x1000 else None
+            elif h1 >> 7 & 7 != 7:
+                distance = _cond_branch(h1, h2)
+        if distance is not None:
+            labels.add(pos + 4 + distance)
+            branch(pos, distance, bool(is_call))
+        pos += 2 if h2 is None else 4
+
+    known, open_end, conditional = _Registers(), True, 0
+    frame_pointer = _frame_pointer(instructions)
+
+    def grow(amount: int) -> None:
+        code.pushed += amount
 
     def adjust(amount: int | None) -> None:
         if amount is None:
             code.register_adjust = True
         elif amount >> 31:
-            code.pushed += (1 << 32) - amount
+            grow((1 << 32) - amount)
 
-    while pos + 2 <= end:
-        if is_data(pos):
-            pos += 2
-            continue
-        h1 = struct.unpack_from("<H", data, pos)[0]
-        if h1 >> 11 < 0x1D:
+    def reload(source: int, at: int) -> None:
+        if source in known.aligned:  # interrupt handlers round SP down on entry
+            code.realign += 4
+        elif not (source == 7 and frame_pointer is not None and at > frame_pointer) and not (code.realign and source in known.popped):
+            code.register_adjust = True
+
+    for pos, h1, h2 in instructions:
+        if pos in labels:
+            known.forget()
+        if h2 is None:
             if h1 & 0xFE00 == 0xB400:
-                code.pushed += 4 * (h1 & 0x1FF).bit_count()
+                grow(4 * (h1 & 0x1FF).bit_count())
             elif h1 & 0xFF80 == 0xB080:
-                code.pushed += 4 * (h1 & 0x7F)
+                grow(4 * (h1 & 0x7F))
             elif h1 & 0xFF87 == 0x4485:
-                adjust(known.get(h1 >> 3 & 0xF))
+                adjust(known.values.get(h1 >> 3 & 0xF))
             elif h1 & 0xFF87 == 0x4685:
-                code.stack_reload = True
-            elif h1 & 0xFF87 == 0x4780 or (h1 & 0xFF87 == 0x4700 and h1 != 0x4770):
+                reload(h1 >> 3 & 0xF, pos)
+            elif h1 & 0xFF87 in (0x4780, 0x4700, 0x4687, 0x4487):
+                register = h1 >> 3 & 0xF
+                table_jump = h1 & 0xFF00 != 0x4700 and register in known.table
+                code.indirect |= h1 & 0xFF87 == 0x4780 or (register != 14 and not table_jump)
+        else:
+            base, single = h1 & 0xF, h1 & 0xFE80 == 0xF800
+            if base == 13:
+                if h1 & 0xFFE0 == 0xE920:  # stmdb sp!
+                    grow(4 * h2.bit_count())
+                elif h1 & 0xFFE0 in (0xE960, 0xE860):  # strd/ldrd with negative writeback
+                    grow(4 * (h2 & 0xFF))
+                elif single and h2 & 0x0B00 == 0x0900:  # any ldr/str with negative writeback
+                    grow(h2 & 0xFF)
+                elif h1 & 0xFFA0 == 0xED20:  # vpush
+                    grow(4 * (h2 & 0xFE))
+            immediate = h1 & 0xF800 == 0xF000 and not h2 & 0x8000
+            if (immediate or h1 & 0xFE00 == 0xEA00) and h2 >> 8 & 0xF == 13:
+                operation = h1 & 0xFBE0
+                plain = h2 & 0x70F0 == 0
+                if immediate and base == 13 and operation in (0xF1A0, 0xF2A0):
+                    grow(_expand_imm(_imm12(h1, h2)) if operation == 0xF1A0 else _imm12(h1, h2))
+                elif immediate and operation in (0xF100, 0xF200):
+                    if base != 13:
+                        reload(base, pos)
+                    elif operation == 0xF100:
+                        adjust(_expand_imm(_imm12(h1, h2)))
+                elif h1 & 0xFFEF == 0xEBAD and plain:
+                    amount = known.values.get(h2 & 0xF)
+                    adjust(-amount & 0xFFFFFFFF if amount is not None else None)
+                elif h1 & 0xFFEF == 0xEB0D and plain:
+                    adjust(known.values.get(h2 & 0xF))
+                elif h1 & 0xFFEF == 0xEA4F and plain:
+                    reload(h2 & 0xF, pos)
+                else:
+                    code.register_adjust = True
+            elif h1 & 0xFF70 == 0xF850 and h2 >> 12 == 13:
+                code.register_adjust = True
+            elif h1 & 0xFF70 == 0xF850 and h2 >> 12 == 15:
+                indexed = not h1 & 0x80 and base in known.near and h2 & 0x0FC0 == 0
+                code.indirect |= not indexed and base != 13
+            elif h1 & 0xFE50 == 0xE810 and h2 & 0x8000 and base != 13:
                 code.indirect = True
-            elif h1 & 0xF800 == 0xE000:
-                branch(pos, _signed(h1 & 0x7FF, 11) * 2, False)
-            elif h1 & 0xF000 == 0xD000 and h1 >> 8 & 0xF < 14:
-                branch(pos, _signed(h1 & 0xFF, 8) * 2, False)
-            _track(known, data, pos, h1, None)
-            if h1 not in (0xBF00, 0x46C0):  # padding
-                open_end = not _ends_flow(h1, None)
-            pos += 2
-            continue
-        if pos + 4 > end:
-            break
-        h2 = struct.unpack_from("<H", data, pos + 2)[0]
-        if h1 == 0xE92D:
-            code.pushed += 4 * h2.bit_count()
-        elif h1 == 0xF84D and h2 & 0x0F00 == 0x0D00:
-            code.pushed += h2 & 0xFF
-        elif h1 == 0xE96D:
-            code.pushed += 4 * (h2 & 0xFF)
-        elif h1 & 0xFFBF == 0xED2D:
-            code.pushed += 4 * (h2 & 0xFE)
-        elif h1 & 0xFBEF == 0xF1AD and h2 & 0x8F00 == 0x0D00:
-            code.pushed += _expand_imm((h1 >> 10 & 1) << 11 | (h2 >> 12 & 7) << 8 | h2 & 0xFF)
-        elif h1 & 0xFBFF == 0xF2AD and h2 & 0x8F00 == 0x0D00:
-            code.pushed += (h1 >> 10 & 1) << 11 | (h2 >> 12 & 7) << 8 | h2 & 0xFF
-        elif h1 & 0xFFEF == 0xEBAD and h2 & 0x0F00 == 0x0D00:
-            amount = known.get(h2 & 0xF) if h2 & 0x70F0 == 0 else None
-            adjust(-amount & 0xFFFFFFFF if amount is not None else None)
-        elif h1 & 0xFFE0 == 0xF380 and h2 & 0xFF00 == 0x8800 and h2 & 0x7F in (8, 9):
-            code.stack_switch = True
-        elif h1 == 0xF3EF and h2 & 0xF07F == 0x8009:
-            code.stack_switch = True
-        elif h1 & 0xF800 == 0xF000 and h2 & 0x8000:
-            if h2 & 0xD000 == 0xD000:
-                branch(pos, _long_branch(h1, h2), True)
-            elif h2 & 0xD000 == 0x9000:
-                branch(pos, _long_branch(h1, h2), False)
-            elif h2 & 0xD000 == 0x8000 and h1 >> 7 & 7 != 7:
-                branch(pos, _cond_branch(h1, h2), False)
-        _track(known, data, pos, h1, h2)
-        open_end = not _ends_flow(h1, h2)
-        pos += 4
+            elif h1 & 0xFFE0 == 0xF380 and h2 & 0xFF00 == 0x8800 and h2 & 0x7F in (8, 9):
+                code.stack_switch = True
+            elif h1 == 0xF3EF and h2 & 0xF07F == 0x8009:
+                code.stack_switch = True
+        known.step(data, pos, h1, h2)
+        ends = _ends_flow(h1, h2) and not conditional
+        if h1 not in (0xBF00, 0x46C0) and (h1, h2) != (0xF3AF, 0x8000):  # padding
+            open_end = not ends
+            code.ends_in_call = h1 & 0xFF87 == 0x4780 if h2 is None else (
+                h1 & 0xF800 == 0xF000 and h2 & 0xD000 == 0xD000)
+        if ends:
+            known.forget()
+        if conditional:
+            conditional -= 1
+            known.forget()
+        elif h2 is None and h1 & 0xFF00 == 0xBF00 and h1 & 0xF:
+            conditional = 4 - ((h1 & 0xF) & -(h1 & 0xF)).bit_length() + 1
     return open_end
 
 
@@ -293,16 +480,13 @@ def parse_object(data: bytes) -> ObjectFile | None:
                     names = [_VENEER.sub(r"\1", n) for n in names]
                 (code.calls if is_call else code.jumps).update(names)
 
-            if _scan(code, body, address, min(end, length), is_data, branch) and end in groups:
-                code.falls_into = groups[end][0][2]
+            code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch)
+            if code.open_end and (after := next((a for a in range(end, end + 4) if a in groups), None)):
+                code.falls_into = groups[after][0][2]
             names = [e[2] for e in groups[address]]
             for _, _, name, bind in groups[address]:
                 binding = {_LOCAL: "local", _WEAK: "weak"}.get(bind, "global")
-                result.functions[name] = Code(
-                    name, binding, code.pushed, code.register_adjust, code.stack_reload,
-                    code.stack_switch, code.indirect, code.stray_jump, code.falls_into,
-                    code.calls, code.jumps,
-                )
+                result.functions[name] = replace(code, name=name, binding=binding)
                 result.aliases[name] = [n for n in names if n != name]
 
     # Split-off cold paths run on their parent's frame.
@@ -313,7 +497,10 @@ def parse_object(data: bytes) -> ObjectFile | None:
             parent.calls |= cold.calls
             parent.jumps |= cold.jumps
             parent.pushed += cold.pushed
+            parent.realign += cold.realign
             parent.indirect |= cold.indirect
+            parent.register_adjust |= cold.register_adjust
+            parent.stack_switch |= cold.stack_switch
             parent.jumps -= {name, parent.name}
             del result.functions[name]
     # Same-named statics cannot be told apart in a linked image.

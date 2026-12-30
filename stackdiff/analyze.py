@@ -1,6 +1,6 @@
 """Worst-case stack depth over the linked call graph."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import StackDiffError
 from .build import Build, Edge, Function, Unknown
@@ -48,9 +48,9 @@ def apply_assumptions(build: Build, config: Config) -> tuple[dict[str, int], lis
                 function.edges, function.unknowns = [], set()
             if fact.frame is not None:
                 function.frame = fact.frame
-                function.unknowns = {
-                    u for u in function.unknowns if u.kind not in ("dynamic", "assembly", "external")
-                }
+                # Without a body, what the function calls stays unknown.
+                known = {"dynamic", "assembly"} | (set() if function.id.startswith("external::") else {"external"})
+                function.unknowns = {u for u in function.unknowns if u.kind not in known}
             if fact.calls is not None:
                 function.unknowns = {u for u in function.unknowns if u.kind != "indirect"}
                 for callee in fact.calls:
@@ -141,22 +141,34 @@ class Analysis:
                 self.best[member] = exits[member] if exits[member][0] == deepest[0] else (
                     deepest[0], [(member, 0, True), *deepest[1]])
             return
-        names = sorted({functions[i].label for i in group})
-        limits = [self.limits[i] for i in group if i in self.limits]
+        limits = {i: self.limits[i] for i in group if i in self.limits}
         if limits:
-            repeats = max(limits)
-            cycle = sum(functions[i].frame for i in group)
+            # Between two entries to limited functions, every other one runs at most once,
+            # unless some cycle avoids the limited functions altogether.
+            free = [i for i in group if i not in limits]
+            fixed = sum(functions[i].frame * count for i, count in limits.items())
+            other, rounds = sum(functions[i].frame for i in free), sum(limits.values())
             rest = max(
                 (self.best[e.target] for i in group for e in functions[i].edges if e.target in self.best),
                 key=lambda item: item[0], default=(0, []),
             )
             for member in group:
-                self.best[member] = (repeats * cycle + rest[0], [(member, repeats * cycle, False), *rest[1]])
+                own = fixed + other * (rounds + (member not in limits))
+                self.best[member] = (own + rest[0], [(member, own, False), *rest[1]])
+            for loop in _components({i: replace(functions[i], edges=[
+                    e for e in functions[i].edges if e.target in free]) for i in free}):
+                edges = [e for i in loop for e in functions[i].edges if e.target in loop]
+                if not all(e.tail for e in edges):
+                    self._mark_cycle(loop)
             return
-        cycle_text = " → ".join(names[:6]) + (" …" if len(names) > 6 else "")
-        self.cycles.update(dict.fromkeys(group, cycle_text))
+        self._mark_cycle(group)
         for member in group:
             self.best[member] = self._simple_path(member, members, exits)
+
+    def _mark_cycle(self, group: list[str]) -> None:
+        names = sorted({self.build.functions[i].label for i in group})
+        text = " → ".join(names[:6]) + (" …" if len(names) > 6 else "")
+        self.cycles.update(dict.fromkeys(group, text))
 
     def _simple_path(self, start: str, members: set[str], exits: dict) -> tuple[int, list]:
         """Deepest path that enters each function of a recursive group once."""
@@ -210,14 +222,15 @@ class Analysis:
                 cycles.add(cycle)
                 unknowns.add(Unknown("recursion", functions[identity].label, cycle))
             for unknown in sorted(unknowns):
-                if (unknown.kind, unknown.function) not in found:
+                file = "" if unknown.kind == "unverified" else functions[identity].file
+                same = unknown.kind, unknown.function, file
+                if same not in found:
                     path, at = [], identity
                     while at is not None:
                         path.append(functions[at].label)
                         at = parent[at]
-                    found[unknown.kind, unknown.function] = Finding(
-                        unknown, path[::-1], functions[identity].file, set())
-                found[unknown.kind, unknown.function].sites.add(unknown.detail)
+                    found[same] = Finding(unknown, path[::-1], file, set())
+                found[same].sites.add(unknown.detail)
             for edge in functions[identity].edges:
                 if edge.target not in parent:
                     parent[edge.target] = identity

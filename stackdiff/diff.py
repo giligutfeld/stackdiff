@@ -91,8 +91,8 @@ def _causes(base: Depth, head: Depth) -> list[Cause]:
     return causes
 
 
-def _identity(finding: Finding) -> tuple[str, str]:
-    return finding.unknown.kind, finding.unknown.function
+def _identity(finding: Finding) -> tuple[str, str, str]:
+    return finding.unknown.kind, finding.unknown.function, finding.file
 
 
 def _split_unknowns(before: Depth, after: Depth) -> tuple[list, list, list]:
@@ -101,7 +101,7 @@ def _split_unknowns(before: Depth, after: Depth) -> tuple[list, list, list]:
     Inlining and renaming change which function an unknown is reported in. An
     unknown under a new name is only new when its file has more of that kind.
     """
-    old = {_identity(f) for f in before.unknowns}
+    old = {_identity(f): len(f.sites) for f in before.unknowns}
     current = {_identity(f) for f in after.unknowns}
 
     def tally(depth: Depth) -> Counter:
@@ -116,8 +116,12 @@ def _split_unknowns(before: Depth, after: Depth) -> tuple[list, list, list]:
     was, now = tally(before), tally(after)
     fresh, moved = [], []
     for finding in after.unknowns:
-        if _identity(finding) not in old:
-            group = finding.unknown.kind, finding.file
+        group = finding.unknown.kind, finding.file
+        if _identity(finding) in old:
+            if finding.unknown.kind == "indirect" and len(finding.sites) > old[_identity(finding)] \
+                    and now[group] > was[group]:
+                fresh.append(finding)
+        else:
             same = finding.unknown.kind != "external" and now[group] <= was[group]
             (moved if same else fresh).append(finding)
     gone = [f for f in before.unknowns if _identity(f) not in current]
@@ -165,6 +169,8 @@ def compare(base_dir, head_dir, config: Config) -> Report:
             result.causes = _causes(before, after)
             (result.new_unknowns, result.resolved_unknowns,
              result.moved_unknowns) = _split_unknowns(before, after)
+        elif base and after:
+            result.new_unknowns = after.unknowns
         if after is None:
             result.problems.append("entry point disappeared, so its budget is no longer checked")
         if result.over_budget and "budget" in config.fail_on:

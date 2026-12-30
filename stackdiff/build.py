@@ -35,6 +35,23 @@ def _shorten_paths(functions: dict[str, "Function"]) -> None:
         }
 
 
+def _separate_files(functions: dict[str, "Function"]) -> None:
+    """Give statics of the same name in equally named files different keys."""
+    groups: dict[str, list[Function]] = {}
+    for function in functions.values():
+        if function.binding != "global" and function.location:
+            groups.setdefault(function.key, []).append(function)
+    for group in groups.values():
+        files = {re.sub(r":\d+:\d+$", "", f.path): [] for f in group}
+        for function in group if len(files) > 1 else ():
+            parts = re.sub(r":\d+:\d+$", "", function.path).split("/")
+            size = 1
+            while size < len(parts) and sum(
+                    o.split("/")[-size:] == parts[-size:] for o in files) > 1:
+                size += 1
+            function.scope = "/".join(parts[-size:])
+
+
 @dataclass(frozen=True, order=True)
 class Unknown:
     kind: str  # recursion, indirect, dynamic, assembly, external, ambiguous, unverified
@@ -60,6 +77,7 @@ class Function:
     edges: list[Edge] = field(default_factory=list)
     unknowns: set[Unknown] = field(default_factory=set)
     path: str = ""  # location relative to the source tree
+    scope: str = ""  # the file, with enough folders to tell it from others in this build
     total: int | None = None  # user-supplied depth that replaces the analysis
 
     @property
@@ -76,7 +94,7 @@ class Function:
         """Identity that survives rebuilding in another directory."""
         if self.binding == "global":
             return self.base_name
-        return f"{self.file}:{self.base_name}"
+        return f"{self.scope or self.file}:{self.base_name}"
 
 
 @dataclass
@@ -100,15 +118,16 @@ class Build:
         found = _preferred(self.symbols.get(name, []))
         if not found:
             file, _, plain = name.rpartition(":")
-            found = [s.function for s in self.symbols.get(plain, []) if s.function.file == file]
+            found = [s.function for s in self.symbols.get(plain, []) if file in (s.function.file, s.function.scope)]
         if not found:
             found = [
                 f for f in self.functions.values()
-                if name in (f.base_name, f.label, f"{f.file}:{f.base_name}", f"{f.file}:{f.label}")
+                if name in (f.base_name, f.label) or name in {
+                    f"{file}:{own}" for file in (f.file, f.scope) for own in (f.base_name, f.label)}
             ]
-        places = {(f.binding == "global", f.file, f.base_name) for f in found}
+        places = {(f.binding == "global", f.key) for f in found}
         if len(places) > 1 and any(f.binding != "weak" for f in found):
-            options = ", ".join(sorted(f"{f.file}:{f.base_name}" for f in found))
+            options = ", ".join(sorted({f"{f.scope or f.file}:{f.base_name}" for f in found}))
             raise StackDiffError(f"'{name}' matches several functions, use one of: {options}")
         return found
 
@@ -128,6 +147,7 @@ def _excluded(path: str, patterns: list[str]) -> bool:
 def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
     """Register object symbols that the compiler's call graph does not mention."""
     done: dict[str, Function] = {}
+    matched: set[str] = set()
     for name in names:
         code = obj.functions[name]
         representative = min([name, *obj.aliases[name]])
@@ -137,6 +157,7 @@ def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
             folded = [f for f in orphans if f.frame == code.pushed and not f.unknowns]
             if folded:
                 twin = folded[0]
+                matched.add(twin.id)
                 function = Function(f"{unit}::{representative}", name, name, twin.location,
                                     twin.frame, code.binding)
             else:
@@ -152,6 +173,9 @@ def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
             done[representative] = function
             pending.append((None, unit, name, function, code, obj))
         define(function, unit, name, code.binding)
+    for orphan in orphans:
+        if orphan.id not in matched:
+            orphan.unknowns.add(Unknown("unverified", "build", f"{orphan.name} is not in the object file"))
 
 
 def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
@@ -179,7 +203,7 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
     symbols: dict[str, list[Symbol]] = {}
     local: dict[tuple[str, str], list[Symbol]] = {}
     warnings, compilers, pending = [], set(), []
-    unmatched = 0
+    unmatched, stale = 0, []
     images: dict[str, tuple[ObjectFile | None, set[str], list[Function]]] = {}
 
     def define(function: Function, unit: str, name: str, binding: str | None) -> None:
@@ -217,6 +241,10 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
             scoped = ":" in node.title
             name = node.title.rsplit(":", 1)[-1]
             code = obj.functions.get(name) if obj else None
+            if obj and not obj.linked and not code and not scoped:
+                # GCC may fold away a static function, never a global one.
+                stale.append(f"{name} ({relative})")
+                continue
             binding = code.binding if code else None if scoped and not obj else "local" if scoped else "global"
             frame, qualifier = node.frame, node.qualifier
             if frame is None:
@@ -236,10 +264,14 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                 if code.pushed > function.frame:
                     detail = f"code moves SP by {code.pushed}, compiler reports {function.frame}"
                     function.unknowns.add(Unknown("assembly", label, detail))
-                elif code.register_adjust or (code.stack_reload and function.frame == 0):
+                elif code.register_adjust:
                     function.unknowns.add(Unknown("assembly", label, "SP set from a register"))
+            if code:
+                function.frame += code.realign
             if obj is None:
                 function.unknowns.add(Unknown("unverified", "build", "no object file to check for assembly"))
+            if code and code.runs_on:
+                function.unknowns.add(Unknown("assembly", label, "runs past its end"))
             if code and code.stack_switch:
                 function.unknowns.add(Unknown("assembly", label, "accesses MSP/PSP"))
             define(function, unit_name, name, binding)
@@ -328,6 +360,8 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                 if name not in listed:
                     listed |= same(name)
                     connect(function, name, unit_name, False, "object code")
+            if code.runs_on and code.falls_into:
+                connect(function, code.falls_into, unit_name, False, "object code")
             if code.indirect and not compiler_indirect and all(same(n) & seen for n in direct):
                 function.unknowns.add(Unknown("indirect", function.label, "object code"))
 
@@ -336,10 +370,14 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
         if len(strong) > 1:
             where = ", ".join(sorted(i.split("::")[0] for i in strong))
             warnings.append(f"'{name}' is defined more than once ({where}); using the deepest")
+    if stale:
+        warnings.append(f"ignored stale .ci entries that are not in the object file: {', '.join(stale[:5])}"
+                        + (f" and {len(stale) - 5} more" if len(stale) > 5 else ""))
     if unmatched:
         warnings.append(
             f"{unmatched} of {len(ci_files)} .ci files have no matching object file; inline "
             "assembly, naked functions and tail calls in them were not checked"
         )
     _shorten_paths(functions)
+    _separate_files(functions)
     return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files))

@@ -16,6 +16,7 @@ from stackdiff.ci import parse_ci  # noqa: E402
 from stackdiff.cli import main  # noqa: E402
 from stackdiff.config import parse_config  # noqa: E402
 from stackdiff.diff import compare  # noqa: E402
+from stackdiff.library import measure  # noqa: E402
 from stackdiff.render import as_json, markdown  # noqa: E402
 
 MAIN = '[[entry]]\nname = "main"\n'
@@ -107,6 +108,20 @@ class UnknownTests(Case):
         head = self.build("h", a=ci({"main": 8, "f": 24, "g": 16, "leaf": 100}, "main>f f>g g>f f>leaf g>leaf"))
         self.assertEqual(self.entry(head).head.bytes, 8 + 24 + 16 + 100)
 
+    def test_recursion_limit_does_not_cover_other_cycles(self):
+        head = self.build("h", a=ci({"main": 8, "f": 8, "g": 8, "h": 8}, "main>f f>g g>f g>h h>g"))
+        self.assertEqual(self.kinds(self.entry(head, config=MAIN + "[assume.f]\nrecursion = 1\n").head), {"recursion"})
+        config = MAIN + "[assume.f]\nrecursion = 1\n[assume.h]\nrecursion = 5\n"
+        self.assertEqual(self.kinds(self.entry(head, config=config).head), set())
+
+    def test_recursion_entered_beside_the_limited_function(self):
+        head = self.build("h", a=ci({"main": 8, "f": 100, "g": 10}, "main>g g>f f>g"))
+        self.assertEqual(self.entry(head, config=MAIN + "[assume.f]\nrecursion = 1\n").head.bytes, 8 + 10 + 100 + 10)
+
+    def test_frame_of_a_missing_function_does_not_cover_its_callees(self):
+        depth = self.entry(self.build("h", a=ci({"main": 8}, "main>f")), config=MAIN + "[assume.f]\nframe = 8\n").head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (16, {"external"}))
+
     def test_stale_assumption_warns(self):
         head = self.build("h", a=ci({"main": 8}, ""))
         report = compare(None, head, parse_config(MAIN + "[assume.gone]\nstack = 1\n"))
@@ -133,6 +148,30 @@ class DiffTests(Case):
         base = self.build("b", a=ci({"main": 16, "f": 8}, "main>f f>*"))
         head = self.build("h", a=ci({"main": 16, "f": 8, "g": 8}, "main>f f>* main>g g>*"))
         self.assertEqual([f.unknown.function for f in self.entry(head, base).new_unknowns], ["g"])
+
+    def test_second_pointer_call_in_the_same_function_is_new(self):
+        base = self.build("b", a=ci({"main": 8}, "main>*"))
+        head = self.build("h", a=ci({"main": 8}, "main>* main>*"))
+        self.assertEqual(len(self.entry(head, base).new_unknowns), 1)
+
+    def test_unknowns_of_a_new_entry_are_new(self):
+        base = self.build("b", a=ci({"other": 8}, ""))
+        head = self.build("h", a=ci({"main": 8}, "main>*"))
+        self.assertTrue(compare(base, head, parse_config(MAIN + '[policy]\nfail_on = ["unknown"]')).failed)
+
+    def test_statics_in_equally_named_files_are_not_mixed_up(self):
+        builds = []
+        for name, called in (("b", "first"), ("h", "second")):
+            builds.append(self.build(
+                name, m=ci({"main": 8}, f"main>{called}", "m.c"),
+                one=ci({"first": 0, "a.c:helper": 40}, "first>a.c:helper", "one/a.c"),
+                two=ci({"second": 0, "a.c:helper": 80}, "second>a.c:helper", "two/a.c")))
+        entry = self.entry(builds[1], builds[0])
+        self.assertEqual([(c.label, c.before, c.after) for c in entry.causes if c.delta],
+                         [("helper", None, 80), ("helper", 40, None)])
+        self.assertEqual(self.entry(builds[1], config='[[entry]]\nname = "two/a.c:helper"').head.bytes, 80)
+        with self.assertRaisesRegex(StackDiffError, "one/a.c:helper, two/a.c:helper"):
+            self.entry(builds[1], config='[[entry]]\nname = "a.c:helper"')
 
     def test_specialised_clone_is_the_same_function(self):
         base = self.build("b", a=ci({"main": 8, "a.c:f": 40}, "main>a.c:f"))
@@ -211,25 +250,91 @@ class InputTests(Case):
 
 @unittest.skipUnless(shutil.which("arm-none-eabi-gcc"), "needs arm-none-eabi-gcc")
 class ObjectTests(Case):
-    def compile(self, name: str, cpu: str = "cortex-m4", **sources: str) -> Path:
+    def compile(self, name: str, cpu: str = "cortex-m4", level: str = "-Os", extra: tuple = (), **sources: str) -> Path:
         folder = self.root / name
         folder.mkdir()
         for file, text in sources.items():
             suffix = ".S" if file.startswith("asm") else ".c"
             (folder / (file + suffix)).write_text(text + "\n")
-            subprocess.run(["arm-none-eabi-gcc", f"-mcpu={cpu}", "-mthumb", "-Os", "-fstack-usage", "-w",
-                            "-fcallgraph-info=su", "-c", file + suffix], cwd=folder, check=True)
+            subprocess.run(["arm-none-eabi-gcc", f"-mcpu={cpu}", "-mthumb", level, "-fstack-usage", "-w",
+                            "-fcallgraph-info=su", *extra, "-c", file + suffix], cwd=folder, check=True)
         return folder
 
     def test_assembly_hidden_from_the_compiler_is_flagged(self):
         cases = {
             "inline": 'int main(void) { __asm volatile("sub sp, #64\\n add sp, #64"); return 0; }',
             "naked": '__attribute__((naked)) int main(void) { __asm("push {r0-r7}\\n pop {r0-r7}\\n bx lr"); }',
+            "add.w": 'int main(void) { __asm volatile("movs r0, #32\\n negs r0, r0\\n add.w sp, sp, r0\\n add sp, #32" ::: "r0"); return 0; }',
+            "mov": 'int main(void) { volatile int a = 1; __asm volatile("mov r3, sp\\n subs r3, #32\\n mov sp, r3\\n add sp, #32" ::: "r3"); return a; }',
+            "r7": '__attribute__((naked)) int main(void) { __asm("mov r7, sp\\n subs r7, #32\\n mov sp, r7\\n add sp, #32\\n bx lr"); }',
+            "changed constant": 'int main(void) { __asm volatile("movs r3, #4\\n subs r3, #8\\n add sp, r3\\n add sp, #4" ::: "r3"); return 0; }',
+            "conditional": 'int main(void) { __asm volatile("mvn r3, #7\\n cmp r0, #0\\n it eq\\n moveq r3, #4\\n add sp, r3" ::: "r3"); return 0; }',
+            "store": 'int main(void) { __asm volatile("strb r0, [sp, #-32]!\\n add sp, #32"); return 0; }',
+            "renamed": 'int main(void) __asm("entry"); int main(void) { __asm volatile("sub sp, #32\\n add sp, #32"); return 0; }',
             "msp": 'int main(void) { __asm volatile("msr msp, r0"); return 0; }',
         }
         for name, source in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.kinds(self.entry(self.compile(name, a=source)).head), {"assembly"})
+
+    def test_naked_function_running_into_the_next_one(self):
+        source = ('__attribute__((naked)) void main(void) { __asm("nop"); }'
+                  "__attribute__((noinline)) int helper(void) { volatile char a[64]; a[0] = 1; return a[0]; }")
+        depth = self.entry(self.compile("fall", level="-O1", a=source)).head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (64, {"assembly"}))
+
+    def test_naked_function_ending_in_a_call(self):
+        source = ('__attribute__((noinline)) void leaf(void) { __asm(""); }'
+                  '__attribute__((naked)) void main(void) { __asm("bl leaf"); }'
+                  "int after(void) { volatile char a[128]; a[0] = 1; return a[0]; }")
+        depth = self.entry(self.compile("call", level="-O1", a=source)).head
+        self.assertEqual(self.kinds(depth), {"assembly"})
+
+    def test_interrupt_handler_realigns_the_stack(self):
+        head = self.compile("isr", "cortex-m3", a="volatile int g; __attribute__((interrupt)) void main(void) { g++; }")
+        depth = self.entry(head).head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 4, set()))
+
+    def test_frame_pointer_moved_by_assembly(self):
+        source = ('int main(void) { volatile char a[8]; __asm volatile("subs r7, #128\\n adds r7, #0\\n mov sp, r7\\n'
+                  ' adds r7, #128\\n mov sp, r7"); a[0] = 0; return a[0]; }')
+        self.assertEqual(self.kinds(self.entry(self.compile("fp", level="-O0", a=source)).head), {"assembly"})
+
+    def test_jumps_through_registers(self):
+        for name, jump in (("mov", "ldr r0, =helper\\n mov pc, r0"), ("ldr", "ldr pc, =helper"),
+                           ("indexed", "ldr pc, [r0, r1, lsl #2]")):
+            with self.subTest(name):
+                source = f'int helper(void) {{ return 1; }} int main(void) {{ __asm volatile("{jump}" ::: "r0"); return 0; }}'
+                self.assertEqual(self.kinds(self.entry(self.compile(name, a=source)).head), {"indirect"})
+
+    def test_ordinary_code_is_not_flagged(self):
+        cases = ";".join(f"case {i}: g({i * 7}); g({i}); break" for i in range(12))
+        flags = "-fno-omit-frame-pointer", "-fstack-protector-all", "-ffunction-sections"
+        source = (f"float s(float a, int x) {{ if (x) return a * x; return a / 3; }} __attribute__((noinline)) void g(int x) {{ volatile int y = x; }} void die(void) {{ for (;;) g(1); }}"
+                  f"int main(int n) {{ volatile char b[600]; b[n] = 1; switch (n) {{ {cases}; }} if (n > 50) die(); return b[1]; }}")
+        for cpu in ("cortex-m0", "cortex-m3", "cortex-m7", "cortex-m33"):
+            for level in ("-O0", "-O1", "-Os", "-O2", "-O3"):
+                with self.subTest(cpu=cpu, level=level):
+                    for number, extra in enumerate(((), flags)):
+                        head = self.compile(f"{cpu}{level}{number}", cpu, level, extra, a=source)
+                        found = {u for f in load_build(head).functions.values() for u in f.unknowns}
+                        self.assertEqual({u for u in found if u.kind != "external"}, set())
+
+    def test_stale_ci_does_not_hide_a_vanished_entry(self):
+        base = self.compile("b", a="int main(void) { return 0; }")
+        head = self.compile("h", a="int other(void) { return 1; }")
+        for suffix in (".ci", ".su"):
+            shutil.copy(base / f"a{suffix}", head / f"a{suffix}")
+        report = compare(base, head, parse_config(MAIN))
+        self.assertTrue(report.failed)
+        self.assertTrue(any("stale" in w for w in report.warnings))
+
+    def test_library_covers_weak_and_strong_definitions(self):
+        folder = self.compile("lib", a="__attribute__((weak)) int f(void) { return 0; }",
+                              b="int f(void) { volatile char a[64]; a[0] = 1; return a[0]; }")
+        subprocess.run(["arm-none-eabi-ar", "rc", "l.a", "a.o", "b.o"], cwd=folder, check=True)
+        library = measure([str(folder / "l.a")])
+        self.assertEqual(library.best[library.exported["f"]][0], 64)
 
     def test_large_cortex_m0_frame_does_not_hide_assembly(self):
         body = 'volatile char b[2000]; b[0] = 1; %s return b[0];'

@@ -30,7 +30,7 @@ Exit codes: 0 fine, 1 policy violated, 2 unusable input.
 exclude = ["tests/*"]    # build files to skip
 
 [[entry]]
-name = "main"            # or "file.c:name" when a static name is not unique
+name = "main"            # or "file.c:name", "dir/file.c:name" when a static name is not unique
 budget = 2048
 
 [[entry]]
@@ -41,7 +41,7 @@ overhead = 32            # exception frame: 32 bytes, 104 with FPU state; add 4 
 [assume."dispatch"]
 calls = ["on_rx", "on_tx"]   # possible targets of its function pointers
 [assume."walk_tree"]
-recursion = 8                # maximum depth
+recursion = 8                # most times it can be on the stack at once
 [assume."memcpy"]
 stack = 20                   # total for the function and everything it calls
 [assume."format"]
@@ -65,7 +65,7 @@ being under budget is **not proven**. Each unknown is listed with the path that 
 | function pointer | `calls` |
 | dynamic allocation | `frame` |
 | assembly | `stack` or `frame` |
-| no stack data (libraries, assembly files) | `stack` |
+| no stack data (libraries) | `stack`; `frame` alone leaves its callees unknown |
 | ambiguous or unverified | keep the `.o` files; for LTO, the linked ELF |
 
 Assumptions are trusted, not checked. `stackdiff library BUILD LIB.a...` suggests values for library
@@ -104,6 +104,9 @@ a read-only token, so they only get the summary. Build both sides with the same 
 ## Limits
 
 - Interrupts are separate entry points. Nesting is not added to the interrupted code's stack.
+- `interrupt` functions round SP down on entry; 4 bytes are added for that on top of GCC's figure.
+- A `switch` compiled to a jump table is occasionally reported as a function pointer (Cortex-M0 mostly).
+- A jump table written by hand in inline assembly can look like a `switch` and go unreported.
 - Every path in the call graph counts, including ones that cannot happen at run time.
 - Thumb code from GCC only. Callback targets are never guessed.
 - With LTO, functions sharing a name in the linked image cannot be checked for assembly.

@@ -27,7 +27,7 @@ def _members(path: Path):
 
 def _reasons(code: Code) -> set[Unknown]:
     checks = {
-        "dynamic": code.register_adjust or (code.stack_reload and code.pushed == 0),
+        "dynamic": code.register_adjust,
         "assembly": code.stack_switch or code.stray_jump,
         "indirect": code.indirect,
     }
@@ -42,12 +42,15 @@ def measure(archives: list[str]) -> Analysis:
         for number, member in enumerate(_members(Path(archive))):
             obj = parse_object(member)
             for name, code in obj.functions.items() if obj else ():
-                function = Function(f"{archive}:{number}:{name}", name, name, "", code.pushed, code.binding)
+                function = Function(f"{archive}:{number}:{name}", name, name, "", code.pushed + code.realign, code.binding)
                 function.unknowns = _reasons(code)
                 functions[function.id] = function
                 pending.append((function, code, f"{archive}:{number}:"))
-                if code.binding == "global" or (code.binding == "weak" and name not in exported):
-                    exported.setdefault(name, function.id)
+                if code.binding != "local":
+                    first = functions[exported.setdefault(name, function.id)]
+                    if first is not function:
+                        # Which definition gets linked depends on the command line: cover both.
+                        first.edges.append(Edge(function.id, tail=True))
     for function, code, prefix in pending:
         for name in sorted({*code.calls, *code.jumps, code.falls_into} - {""}):
             target = prefix + name if prefix + name in functions else exported.get(name)
