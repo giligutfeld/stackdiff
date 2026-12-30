@@ -1,0 +1,323 @@
+"""Load a build directory and link its per-file call graphs into one graph."""
+
+import fnmatch
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+from . import StackDiffError
+from .ci import INDIRECT, parse_ci, parse_su
+from .elf import ObjectFile, parse_object
+
+_CLONE = re.compile(r"\.(constprop|isra|part|lto_priv|localalias|cold)(\.\d+)?$")
+
+
+@dataclass(frozen=True, order=True)
+class Unknown:
+    kind: str  # recursion, indirect, dynamic, assembly, external, ambiguous, unverified
+    function: str
+    detail: str = ""
+
+
+@dataclass
+class Edge:
+    target: str
+    tail: bool = False
+    site: str = ""
+
+
+@dataclass
+class Function:
+    id: str
+    name: str
+    label: str
+    location: str
+    frame: int
+    binding: str | None  # None when no object file was available to tell
+    edges: list[Edge] = field(default_factory=list)
+    unknowns: set[Unknown] = field(default_factory=set)
+    total: int | None = None  # user-supplied depth that replaces the analysis
+
+    @property
+    def file(self) -> str:
+        path = re.sub(r":\d+:\d+$", "", self.location)
+        return re.split(r"[/\\]", path)[-1]
+
+    @property
+    def base_name(self) -> str:
+        name = self.name
+        while (shorter := _CLONE.sub("", name)) != name:
+            name = shorter
+        return name
+
+    @property
+    def key(self) -> str:
+        """Identity that survives rebuilding in another directory."""
+        if self.binding == "global":
+            return self.base_name
+        return f"{self.file}:{self.base_name}"
+
+
+@dataclass
+class Symbol:
+    """One name for a function. Aliases and folded bodies bind each name separately."""
+
+    binding: str | None
+    function: Function
+
+
+@dataclass
+class Build:
+    functions: dict[str, Function]
+    symbols: dict[str, list["Symbol"]]
+    warnings: list[str]
+    compilers: set[str]
+    has_objects: bool
+
+    def find(self, name: str) -> list[Function]:
+        """Look up a user-written name: symbol, file.c:symbol or C++ signature."""
+        found = _preferred(self.symbols.get(name, []))
+        if not found:
+            file, _, plain = name.rpartition(":")
+            found = [s.function for s in self.symbols.get(plain, []) if s.function.file == file]
+        if not found:
+            found = [
+                f for f in self.functions.values()
+                if name in (f.base_name, f.label, f"{f.file}:{f.base_name}", f"{f.file}:{f.label}")
+            ]
+        places = {(f.binding == "global", f.file, f.base_name) for f in found}
+        if len(places) > 1 and any(f.binding != "weak" for f in found):
+            options = ", ".join(sorted(f"{f.file}:{f.base_name}" for f in found))
+            raise StackDiffError(f"'{name}' matches several functions, use one of: {options}")
+        return found
+
+
+def _bound(candidates: list[Symbol], binding: str | None) -> list[Function]:
+    return [s.function for s in candidates if s.binding == binding]
+
+
+def _preferred(candidates: list[Symbol]) -> list[Function]:
+    return _bound(candidates, "global") or _bound(candidates, "weak")
+
+
+def _excluded(path: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+
+
+def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
+    """Register object symbols that the compiler's call graph does not mention."""
+    done: dict[str, Function] = {}
+    for name in names:
+        code = obj.functions[name]
+        representative = min([name, *obj.aliases[name]])
+        function = done.get(representative)
+        if function is None:
+            # Identical code folding emits one body under another function's name.
+            folded = [f for f in orphans if f.frame == code.pushed and not f.unknowns]
+            if folded:
+                twin = folded[0]
+                function = Function(f"{unit}::{representative}", name, name, twin.location,
+                                    twin.frame, code.binding)
+            else:
+                function = Function(f"{unit}::{representative}", name, name, "", 0, code.binding)
+                source = unit.rsplit("/", 1)[-1]
+                if obj.linked:
+                    function.unknowns.add(Unknown("external", name, "library or assembly"))
+                elif obj.compiler and not orphans and len(names) == len(obj.functions):
+                    detail = f"{source} was compiled without -fcallgraph-info=su"
+                    function.unknowns.add(Unknown("external", name, detail))
+                else:
+                    function.unknowns.add(Unknown("assembly", name, f"defined in {source}"))
+            done[representative] = function
+            pending.append((None, unit, name, function, code, obj))
+        define(function, unit, name, code.binding)
+
+
+def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
+    root = Path(root)
+    if not root.is_dir():
+        raise StackDiffError(f"build directory not found: {root}")
+    ci_files, object_files = [], {}
+    for folder, folders, names in os.walk(root):
+        folders.sort()
+        for name in sorted(names):
+            path = Path(folder, name)
+            relative = path.relative_to(root).as_posix()
+            if _excluded(relative, exclude or []):
+                continue
+            if name.endswith(".ci"):
+                ci_files.append((relative, path))
+            elif name.endswith((".o", ".obj")):
+                object_files[str(PurePosixPath(relative).with_suffix(""))] = path
+    if not ci_files:
+        raise StackDiffError(
+            f"no .ci files in {root}; compile with -fstack-usage -fcallgraph-info=su (GCC 10+)"
+        )
+
+    functions: dict[str, Function] = {}
+    symbols: dict[str, list[Symbol]] = {}
+    local: dict[tuple[str, str], list[Symbol]] = {}
+    warnings, compilers, pending = [], set(), []
+    unmatched = 0
+    images: dict[str, tuple[ObjectFile | None, set[str], list[Function]]] = {}
+
+    def define(function: Function, unit: str, name: str, binding: str | None) -> None:
+        functions[function.id] = function
+        symbol = Symbol(binding, function)
+        symbols.setdefault(name, []).append(symbol)
+        local.setdefault((unit, name), []).append(symbol)
+
+    for relative, path in ci_files:
+        unit_name = str(PurePosixPath(relative).with_suffix(""))
+        unit = parse_ci(path.read_text("utf-8", "replace"))
+        if unit.bad_lines:
+            warnings.append(f"{relative}: ignored {len(unit.bad_lines)} unrecognised lines")
+        usage = None
+        obj = None
+        lto = re.sub(r"\.ltrans\d*(\.ltrans)?$", "", relative.removesuffix(".ci"))
+        if object_path := object_files.pop(unit_name, None):
+            obj = parse_object(object_path.read_bytes())
+        elif lto != unit_name and (root / lto).is_file():
+            # LTO objects are temporary, but the linked image sits next to the .ci files.
+            if lto not in images:
+                images[lto] = (parse_object((root / lto).read_bytes()), set(), [])
+            obj = images[lto][0]
+        if obj is None:
+            unmatched += 1
+        elif obj.compiler:
+            compilers.add(obj.compiler)
+
+        defined = {t.rsplit(":", 1)[-1] for t, n in unit.nodes.items() if n.defined}
+        leftovers = [n for n in obj.functions if not defined & {n, *obj.aliases[n]}] if obj and not obj.linked else []
+        orphans: list[Function] = []
+        for node in unit.nodes.values():
+            if not node.defined or node.title == INDIRECT:
+                continue
+            scoped = ":" in node.title
+            name = node.title.rsplit(":", 1)[-1]
+            code = obj.functions.get(name) if obj else None
+            binding = code.binding if code else None if scoped and not obj else "local" if scoped else "global"
+            frame, qualifier = node.frame, node.qualifier
+            if frame is None:
+                if usage is None:
+                    su = path.with_suffix(".su")
+                    usage = parse_su(su.read_text("utf-8", "replace")) if su.exists() else {}
+                frame, qualifier = usage.get(node.location, (None, ""))
+            function = Function(
+                f"{unit_name}::{node.title}", name, node.label, node.location, frame or 0, binding
+            )
+            if frame is None:
+                function.unknowns.add(Unknown("external", node.label, "no stack data from compiler"))
+            elif "dynamic" in qualifier and "bounded" not in qualifier:
+                function.unknowns.add(Unknown("dynamic", node.label))
+            elif code:
+                if code.pushed > function.frame:
+                    detail = f"code moves SP by {code.pushed}, compiler reports {function.frame}"
+                    function.unknowns.add(Unknown("assembly", node.label, detail))
+                elif code.register_adjust or (code.stack_reload and function.frame == 0):
+                    function.unknowns.add(Unknown("assembly", node.label, "SP set from a register"))
+            if obj is None:
+                function.unknowns.add(Unknown("unverified", "build", "no object file to check for assembly"))
+            if code and code.stack_switch:
+                function.unknowns.add(Unknown("assembly", node.label, "accesses MSP/PSP"))
+            define(function, unit_name, name, binding)
+            for alias in obj.aliases[name] if code else ():
+                if alias not in defined:
+                    define(function, unit_name, alias, obj.functions[alias].binding)
+            pending.append((unit, unit_name, node.title, function, code, obj))
+            if obj and not code:
+                orphans.append(function)
+        if obj and obj.linked:
+            images[lto][1].update(defined)
+            images[lto][2].extend(orphans)
+        else:
+            _define_leftovers(obj, leftovers, orphans, unit_name, define, pending)
+
+    for stem, path in object_files.items():
+        obj = parse_object(path.read_bytes())
+        if obj is None:
+            continue
+        _define_leftovers(obj, list(obj.functions), [], stem, define, pending)
+
+    for image, (obj, defined, orphans) in images.items():
+        if obj:
+            names = [n for n in obj.functions
+                     if n not in symbols and not defined & {n, *obj.aliases[n]}]
+            _define_leftovers(obj, names, orphans, image, define, pending)
+
+    def resolve(name: str, unit: str) -> tuple[list[Function], bool]:
+        here = local.get((unit, name), [])
+        if found := _bound(here, "local") or _bound(here, "global"):
+            return found, False
+        everywhere = symbols.get(name, [])
+        strong = _bound(everywhere, "global")
+        if here and here[0].binding is None:
+            return _bound(here, None) + strong, bool(strong)
+        if chosen := _preferred(everywhere):
+            return chosen, False
+        # Without object files a weak definition looks exactly like a static one.
+        guesses = _bound(everywhere, None)
+        return guesses, bool(guesses)
+
+    def connect(function: Function, name: str, unit: str, tail: bool, site: str) -> None:
+        targets, ambiguous = resolve(name, unit)
+        if ambiguous:
+            function.unknowns.add(Unknown("ambiguous", name, "weak or static? no object file to tell"))
+        if not targets:
+            missing = f"external::{name}"
+            if missing not in functions:
+                functions[missing] = Function(missing, name, name, "", 0, "global")
+                functions[missing].unknowns.add(Unknown("external", name, "library or assembly"))
+            targets = [functions[missing]]
+        for target in targets:
+            for edge in function.edges:
+                if edge.target == target.id:
+                    edge.tail &= tail
+                    break
+            else:
+                function.edges.append(Edge(target.id, tail, site))
+
+    outgoing: dict[int, dict[str, list[tuple[str, str]]]] = {}
+    for unit, unit_name, title, function, code, obj in pending:
+        listed, compiler_indirect = set(), False
+
+        def same(name, obj=obj):
+            """Every name the object file gives to this address."""
+            return {name, *(obj.aliases.get(name, ()) if obj else ())}
+
+        if unit is not None:
+            if id(unit) not in outgoing:
+                table = outgoing[id(unit)] = {}
+                for source, target, site in unit.edges:
+                    table.setdefault(source, []).append((target, site))
+            for target, site in outgoing[id(unit)].get(title, []):
+                if target == INDIRECT:
+                    compiler_indirect = True
+                    function.unknowns.add(Unknown("indirect", function.label, site))
+                    continue
+                name = target.rsplit(":", 1)[-1]
+                listed |= same(name)
+                tail = bool(code and same(name) & code.jumps and not same(name) & code.calls)
+                connect(function, name, unit_name, tail, site)
+        if code:
+            seen = code.calls | code.jumps
+            direct = {n.rsplit(":", 1)[-1] for n, _ in outgoing[id(unit)].get(title, [])} if unit else set()
+            for name in sorted(seen - listed):
+                if name not in listed:
+                    listed |= same(name)
+                    connect(function, name, unit_name, False, "object code")
+            if code.indirect and not compiler_indirect and all(same(n) & seen for n in direct):
+                function.unknowns.add(Unknown("indirect", function.label, "object code"))
+
+    for name, found in sorted(symbols.items()):
+        strong = {f.id for f in _bound(found, "global")}
+        if len(strong) > 1:
+            where = ", ".join(sorted(i.split("::")[0] for i in strong))
+            warnings.append(f"'{name}' is defined more than once ({where}); using the deepest")
+    if unmatched:
+        warnings.append(
+            f"{unmatched} of {len(ci_files)} .ci files have no matching object file; inline "
+            "assembly, naked functions and tail calls in them were not checked"
+        )
+    return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files))
