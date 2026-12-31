@@ -9,15 +9,16 @@ from . import StackDiffError
 FAIL_CHOICES = ("budget", "growth", "unknown")
 
 
+IMAGE = "image"  # budget = "image": the size each build gives the stack of this task
+MEASURED = "measured"  # frame = "measured": what the machine code shows is right
+
+
 @dataclass
 class Entry:
     name: str
-    budget: int | None = None
-    overhead: int = 0
-    fpu_overhead: int = 0  # added when the code reached from here uses the FPU
-
-
-MEASURED = "measured"  # frame = "measured": what the machine code shows is right
+    budget: int | str | None = None
+    overhead: int | None = None  # None: what the RTOS needs with budget = "image", else 0
+    fpu_overhead: int | None = None  # added when the code reached from here uses the FPU
 
 
 @dataclass
@@ -36,6 +37,7 @@ class Config:
     libraries: list[str] = field(default_factory=list)
     fail_on: list[str] = field(default_factory=lambda: ["budget"])
     growth_bytes: int = 0
+    origin: str = ""  # where the entries come from, when there is no config file
 
 
 def _check_keys(table, allowed: set[str], where: str) -> None:
@@ -84,8 +86,12 @@ def parse_config(text: str) -> Config:
             raise StackDiffError(f"entry '{name}' is listed twice")
         where = f"entry '{name}'"
         config.entries.append(
-            Entry(name, _size(item, "budget", where), _size(item, "overhead", where, 0), _size(item, "fpu_overhead", where, 0))
+            Entry(name, IMAGE if item.get("budget") == IMAGE else _size(item, "budget", where),
+                  _size(item, "overhead", where), _size(item, "fpu_overhead", where))
         )
+
+    if not config.libraries and any(entry.budget == IMAGE for entry in config.entries):
+        raise StackDiffError("budget = \"image\" needs the linked ELF in 'libraries'")
 
     assume = raw.get("assume", {})
     _check_keys(assume, set(assume) if isinstance(assume, dict) else set(), "[assume]")

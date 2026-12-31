@@ -8,9 +8,12 @@ from . import StackDiffError, __version__
 from .analyze import Analysis
 from .config import Config, load_config
 from .diff import compare
-from .init import starter
+from .init import automatic, starter
 from .library import load
 from .render import as_json, markdown
+
+
+_CONFIG = "stackdiff.toml"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -27,7 +30,8 @@ def _parser() -> argparse.ArgumentParser:
                              help="libc.a, firmware.elf, ...: measure functions without compiler data here")
 
     def outputs(command):
-        command.add_argument("-c", "--config", default="stackdiff.toml")
+        command.add_argument("-c", "--config", help="default: stackdiff.toml; without one, main, tasks and interrupt handlers "
+                             "are found in the linked image")
         libraries(command)
         command.add_argument("--markdown", metavar="FILE", help="write Markdown here instead of stdout")
         command.add_argument("--json", metavar="FILE", help="also write JSON here")
@@ -41,7 +45,7 @@ def _parser() -> argparse.ArgumentParser:
     outputs(report)
     init = commands.add_parser("init", help="write a first stackdiff.toml for a build")
     init.add_argument("build")
-    init.add_argument("-o", "--output", default="stackdiff.toml", metavar="FILE")
+    init.add_argument("-o", "--output", default=_CONFIG, metavar="FILE")
     libraries(init)
     roots = commands.add_parser("roots", help="list functions nobody calls: candidate entry points")
     roots.add_argument("build")
@@ -50,18 +54,35 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _libraries(paths: list[str], root: str) -> list[str]:
+    """Files of a build are named from its directory, so that each build uses its own."""
+    result, root = [], Path(root).resolve()
+    for path in paths:
+        full = Path(path).resolve()
+        inside = full.relative_to(root) if full.is_relative_to(root) else Path(path)
+        result.append(inside.as_posix() if (root / inside).is_file() else str(full))
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "init":
             if Path(args.output).exists():
                 raise StackDiffError(f"{args.output} already exists")
-            text, summary = starter(args.build, [str(Path(path).resolve()) for path in args.library])
+            text, summary = starter(args.build, _libraries(args.library, args.build))
             Path(args.output).write_text(text, "utf-8")
             print(f"wrote {args.output}: {summary}")
             return 0
-        config = load_config(args.config) if args.config else Config()
-        config.libraries += [str(Path(path).resolve()) for path in args.library]
+        build = args.head if args.command == "diff" else args.build
+        libraries = _libraries(args.library, build)
+        path = args.config or (_CONFIG if args.command != "roots" and Path(_CONFIG).exists() else None)
+        analysis = None
+        if path or args.command == "roots":
+            config = load_config(path) if path else Config()
+            config.libraries += libraries
+        else:
+            config, analysis = automatic(build, libraries)
         if args.command == "roots":
             analysis = Analysis(load(args.build, config), config)
             rows = []
@@ -71,8 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             for size, unknown, label, location in sorted(rows, key=lambda r: (-r[0], r[2])):
                 print(f"{size:6d}{unknown:4s}  {label}  {location}")
             return 0
-        base, head = (args.base, args.head) if args.command == "diff" else (None, args.build)
-        report = compare(base, head, config)
+        report = compare(args.base if args.command == "diff" else None, build, config, analysis)
         text = markdown(report)
         if args.json:
             Path(args.json).write_text(json.dumps(as_json(report), indent=2) + "\n", "utf-8")

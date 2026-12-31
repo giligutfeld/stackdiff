@@ -2,6 +2,7 @@
 
 from .analyze import FPU, Depth, Finding
 from .diff import EntryDiff, Report
+from .newlib import LARGE_ANGLES
 
 MARKER = "<!-- stackdiff -->"
 _LIMIT = 60_000  # GitHub rejects comments above 65536 characters
@@ -13,6 +14,7 @@ _STATUS = {
     "grew": "🔺 grew",
     "new-unknown": "❔ new unknown",
     "shrank": "🔽 shrank",
+    "resized": "📏 other stack size",
     "unchanged": "✅ unchanged",
 }
 _KINDS = {
@@ -66,6 +68,8 @@ def _chain(depth: Depth, before: dict[str, int] | None) -> list[str]:
 
 def _facts(item: EntryDiff) -> list[str]:
     lines = [f"- ❌ {problem}" for problem in item.problems]
+    if item.resized:
+        lines.append(f"- 📏 Its stack went from {item.base_budget} to {item.budget} bytes")
     for cause in item.causes:
         if cause.label == FPU:
             what = f"now saved too, because {_code(cause.location)} uses the FPU" if cause.after else \
@@ -80,6 +84,11 @@ def _facts(item: EntryDiff) -> list[str]:
             what = f"{cause.before} → {cause.after} bytes"
         change = f"{cause.delta:+d}" if cause.delta else "0"
         lines.append(f"- {change}: {_code(cause.label)} {what}")
+    for step in item.head.chain if item.head else ():
+        if step.label in LARGE_ANGLES and step.bytes:
+            below = sum(s.bytes for s in item.head.chain[item.head.chain.index(step):])
+            lines.append(f"- ℹ️ {below} of these bytes are for {_code(step.label)}, which `sin`, `cos` and `tan` call only for angles "
+                         f"above {LARGE_ANGLES[step.label]} radians. To leave it out: `[assume.{step.label}]` `stack = 0`")
     lines += [f"- ❔ New unknown: {_finding(f)}" for f in item.new_unknowns[:10]]
     if len(item.new_unknowns) > 10:
         lines.append(f"- … and {len(item.new_unknowns) - 10} more new unknowns")
@@ -93,7 +102,7 @@ def _facts(item: EntryDiff) -> list[str]:
 
 def _same_reason(item: EntryDiff) -> tuple:
     """Entry points with equal keys changed for the same reason, whichever way they reach it."""
-    return (item.status, tuple(item.problems),
+    return (item.status, tuple(item.problems), item.resized and (item.base_budget, item.budget),
             tuple((c.label, c.before, c.after, c.replaces) for c in item.causes),
             tuple((f.unknown.kind, f.unknown.function) for f in item.new_unknowns),
             len(item.resolved_unknowns), tuple(f.unknown.function for f in item.moved_unknowns))
@@ -118,7 +127,9 @@ def _section(items: list[EntryDiff]) -> list[str]:
 
 
 def _row(item: EntryDiff, single: bool) -> str:
-    budget = "—" if item.entry.budget is None else str(item.entry.budget)
+    budget = "—" if item.budget is None else str(item.budget)
+    if item.resized:
+        budget = f"{item.base_budget} → {budget}"
     if single:
         status = "❌ over budget" if item.over_budget else ""
         return f"| {_code(item.entry.name)} | {_bytes(item.head)} | {budget} | {status} |"
@@ -158,11 +169,15 @@ def markdown(report: Report) -> str:
                   "so staying within budget is not proven.", ""]
     if report.measured:
         lines += [f"{report.measured} library function(s) in these totals were measured from machine code.", ""]
+    if report.origin:
+        lines += [report.origin, ""]
     reasons: dict[tuple, list[EntryDiff]] = {}
     for number, item in enumerate(interesting):
         reasons.setdefault((number,) if report.single else _same_reason(item), []).append(item)
     for items in reasons.values():
-        lines += _section(items)
+        if report.single or items[0].problems or items[0].status != "over-budget" or items[0].delta or items[0].new_unknowns \
+                or items[0].resized:
+            lines += _section(items)
     if report.uncovered:
         lines += [f"<details><summary>{len(report.uncovered)} grown frame(s) outside every entry point"
                   "</summary>", ""]
@@ -229,7 +244,8 @@ def as_json(report: Report) -> dict:
         "entries": [
             {
                 "name": e.entry.name,
-                "budget": e.entry.budget,
+                "budget": e.budget,
+                "base_budget": e.base_budget,
                 "status": e.status,
                 "delta": e.delta,
                 "problems": e.problems,

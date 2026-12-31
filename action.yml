@@ -8,8 +8,8 @@ inputs:
     description: Build directory of the pull request
     required: true
   config:
-    description: Path to stackdiff.toml
-    default: stackdiff.toml
+    description: "Path of the configuration. Default: stackdiff.toml if there is one; else main, tasks and interrupt handlers are found in the linked image, and nothing fails"
+    default: ""
   comment:
     description: Post the report as a pull request comment (needs pull-requests write permission)
     default: "true"
@@ -41,7 +41,7 @@ runs:
         CONFIG: ${{ inputs.config }}
       run: |
         status=0
-        python -P -m stackdiff diff "$BASE" "$HEAD" -c "$CONFIG" \
+        python -P -m stackdiff diff "$BASE" "$HEAD" ${CONFIG:+-c "$CONFIG"} \
           --markdown "$RUNNER_TEMP/stackdiff.md" --json "$RUNNER_TEMP/stackdiff.json" || status=$?
         if [ "$status" -gt 1 ]; then exit "$status"; fi
         cat "$RUNNER_TEMP/stackdiff.md" >> "$GITHUB_STEP_SUMMARY"

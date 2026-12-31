@@ -5,9 +5,10 @@ from dataclasses import dataclass, field
 
 from . import StackDiffError
 from .analyze import FPU, Analysis, Depth, Finding
-from .config import Config, Entry
+from .config import IMAGE, Config, Entry
 from .library import load
 from .newlib import ASSERT
+from .stacks import TaskStack, task_stacks
 
 
 @dataclass
@@ -28,6 +29,8 @@ class EntryDiff:
     entry: Entry
     base: Depth | None
     head: Depth | None
+    base_budget: int | None = None  # differs from the other when a change gives a task another stack
+    budget: int | None = None
     causes: list[Cause] = field(default_factory=list)
     new_unknowns: list[Finding] = field(default_factory=list)
     resolved_unknowns: list[Finding] = field(default_factory=list)
@@ -40,7 +43,11 @@ class EntryDiff:
 
     @property
     def over_budget(self) -> bool:
-        return bool(self.head and self.entry.budget is not None and self.head.bytes > self.entry.budget)
+        return bool(self.head and self.budget is not None and self.head.bytes > self.budget)
+
+    @property
+    def resized(self) -> bool:
+        return None not in (self.base_budget, self.budget) and self.base_budget != self.budget
 
     @property
     def status(self) -> str:
@@ -54,7 +61,7 @@ class EntryDiff:
             return "grew"
         if self.new_unknowns:
             return "new-unknown"
-        return "shrank" if self.delta < 0 else "unchanged"
+        return "shrank" if self.delta < 0 else "resized" if self.resized else "unchanged"
 
 
 @dataclass
@@ -64,6 +71,7 @@ class Report:
     uncovered: list[Cause] = field(default_factory=list)
     single: bool = False
     measured: int = 0  # library functions in the totals, sized from machine code
+    origin: str = ""  # where the entries come from, when there is no config file
 
     @property
     def failed(self) -> bool:
@@ -147,10 +155,23 @@ def _uncovered(base: Analysis, head: Analysis, names: list[str]) -> list[Cause]:
     return sorted(changed, key=lambda c: (-c.delta, c.label))
 
 
-def compare(base_dir, head_dir, config: Config) -> Report:
+def _measure(entry: Entry, analysis: Analysis, stacks: dict[str, TaskStack]) -> tuple[Depth | None, int | None]:
+    """How deep an entry point goes in one build, and the budget it has there."""
+    budget, overhead, fpu_overhead = entry.budget, entry.overhead, entry.fpu_overhead
+    if budget == IMAGE:
+        budget = None
+        if stack := next((stacks[f.id] for f in analysis.build.find(entry.name) if f.id in stacks), None):
+            budget = stack.size
+            overhead = stack.overhead if overhead is None else overhead
+            fpu_overhead = stack.fpu_overhead if fpu_overhead is None else fpu_overhead
+    return analysis.depth(entry.name, overhead or 0, fpu_overhead or 0), budget
+
+
+def compare(base_dir, head_dir, config: Config, head: Analysis | None = None) -> Report:
+    """head: what head_dir gives with this config, if that is known already."""
     if not config.entries:
         raise StackDiffError("the config has no [[entry]]; run 'stackdiff roots BUILD' for candidates")
-    head = Analysis(load(head_dir, config), config)
+    head = head or Analysis(load(head_dir, config), config)
     base = Analysis(load(base_dir, config), config, newer=head.build) if base_dir is not None else None
     warnings = [*head.build.warnings, *head.warnings]
     if base:
@@ -163,12 +184,13 @@ def compare(base_dir, head_dir, config: Config) -> Report:
             warnings.append("only one build has object files, so the two are not measured alike")
 
     results = []
+    stacks = [task_stacks(a.build) if a and any(e.budget == IMAGE for e in config.entries) else {} for a in (base, head)]
     for entry in config.entries:
-        after = head.depth(entry.name, entry.overhead, entry.fpu_overhead)
-        before = base.depth(entry.name, entry.overhead, entry.fpu_overhead) if base else None
+        after, budget = _measure(entry, head, stacks[1])
+        before, base_budget = _measure(entry, base, stacks[0]) if base else (None, None)
         if after is None and before is None:
             raise StackDiffError(f"entry '{entry.name}' not found in the build")
-        result = EntryDiff(entry, before, after)
+        result = EntryDiff(entry, before, after, base_budget, budget if after else base_budget)
         if before and after:
             result.causes = _causes(before, after)
             (result.new_unknowns, result.resolved_unknowns,
@@ -177,9 +199,15 @@ def compare(base_dir, head_dir, config: Config) -> Report:
             result.new_unknowns = after.unknowns
         if after is None:
             result.problems.append("entry point disappeared, so its budget is no longer checked")
+        elif entry.budget == IMAGE and budget is None:
+            if base_budget is not None and "budget" in config.fail_on:
+                result.problems.append("the size of its stack is no longer found in the image, so its budget is not checked")
+            else:
+                warnings.append(f"the size of the stack of '{entry.name}' was not found in the image, so its budget is not "
+                                "checked; to check it, write the number in the config")
         if result.over_budget and "budget" in config.fail_on:
-            already = before and before.bytes - entry.budget
-            result.problems.append(f"{after.bytes - entry.budget} bytes over budget" + (
+            already = before and base_budget is not None and before.bytes - base_budget
+            result.problems.append(f"{after.bytes - budget} bytes over budget" + (
                 f"; {already} over before this change" if (already or 0) > 0 else ""))
         if (result.delta or 0) > config.growth_bytes and "growth" in config.fail_on:
             result.problems.append(f"grew by {result.delta} bytes")
@@ -197,4 +225,4 @@ def compare(base_dir, head_dir, config: Config) -> Report:
     if not config.libraries and any(f.unknown.kind == "external" for r in results if r.head for f in r.head.unknowns):
         warnings.append("some library functions have no stack data; name the linked ELF or libc.a in "
                         "'libraries' to measure them")
-    return Report(results, warnings, uncovered, base is None, measured)
+    return Report(results, warnings, uncovered, base is None, measured, config.origin)

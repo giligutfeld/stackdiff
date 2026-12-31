@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check whole FreeRTOS tasks: `init` on the image alone against what the tasks use in QEMU.
+"""Check whole FreeRTOS tasks: what the image tells about their stacks against what they use in QEMU.
 
 The tests of tests/real run as FreeRTOS tasks. A timer switches away from them at random
 points, so that the kernel saves registers at every depth of their stacks. For each task, the
-size that `init` finds must be the real one, and the use it predicts must not be below the
+size found in the image must be the real one, and the use it predicts must not be below the
 high-water mark. Needs arm-none-eabi-gcc and qemu-system-arm.
 
 Usage: tests/freertos_check.py KERNEL SOURCES [-O2] [cm3|cm4f|cm33|cm33f ...] [NAME ...]
@@ -15,12 +15,11 @@ import os
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
 from real_code import HERE, LINKER, analyse, build
 
-from stackdiff.init import starter
+from stackdiff.stacks import task_stacks
 
 HANDLERS = "vPortSVCHandler", "xPortPendSVHandler", "xPortSysTickHandler"
 V8 = "SVC_Handler", "PendSV_Handler", "SysTick_Handler"
@@ -79,15 +78,14 @@ def measure(port: str, name: str, kernel: Path, sources: Path, level: str) -> li
         except subprocess.TimeoutExpired as late:
             output = (late.stdout or b"").decode() + "timeout"
         lines = [line.split() for line in output.splitlines()]
-        found = tomllib.loads(starter(str(folder), [])[0].replace("= ?", "= 0"))
-        entries = {e["name"]: e for e in found["entry"]}
         analysis = analyse(name, folder)
+        stacks = {analysis.build.functions[key].name: stack for key, stack in task_stacks(analysis.build).items()}
         rows = []
         for number, test in enumerate(names):
-            entry = entries.get(f"task_{test}", {})
-            depth = analysis.depth(f"task_{test}", entry.get("overhead", 0), entry.get("fpu_overhead", 0))
+            stack = stacks.get(f"task_{test}")
+            depth = analysis.depth(f"task_{test}", *(stack.overhead, stack.fpu_overhead) if stack else ())
             measured = lines[number] if number < len(lines) and len(lines[number]) == 3 else None
-            rows.append({"port": port, "project": name, "test": test, "size": entry.get("budget"),
+            rows.append({"port": port, "project": name, "test": test, "size": stack and stack.size,
                          "predicted": depth.bytes, "complete": not depth.unknowns,
                          "real_size": int(measured[0]) if measured else None,
                          "note": {"F": " (test failed)", "n": " (never interrupted)"}.get(measured[2], "") if measured else "",

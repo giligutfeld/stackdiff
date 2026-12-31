@@ -8,6 +8,7 @@ from .newlib import AT_MOST_ONCE
 
 _SEARCH_LIMIT = 20_000
 _ROUND_LIMIT = 1_000
+OVERHEAD = "interrupt or task switch"
 FPU = "FPU registers"  # step of a chain; its location is the function that uses them
 
 
@@ -286,7 +287,7 @@ class Analysis:
             steps.insert(0, Step("(fpu)", FPU, user.label, fpu_overhead))
             value += fpu_overhead
         if overhead:
-            steps.insert(0, Step("(overhead)", "configured overhead", "", overhead))
+            steps.insert(0, Step("(overhead)", OVERHEAD, "", overhead))
         return Depth(value + overhead, steps, self.unknowns([r.id for r in roots]))
 
     def _step(self, identity: str, size: int, tail: bool) -> Step:

@@ -2,6 +2,7 @@
 except for ObjectTests, which are skipped without arm-none-eabi-gcc."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -639,6 +640,60 @@ class ObjectTests(Case):
                 self.assertEqual(groups["Interrupt handlers"], ["reset", "tick_isr"])
                 self.assertEqual(groups["Address used in code"], ["hook"])
 
+    def stacks(self, build, config):
+        """By entry point: its budget, and what does not come from its own code."""
+        entries = compare(None, build, parse_config(config)).entries
+        return {e.entry.name: (e.budget, sum(s.bytes for s in e.head.chain if s.key.startswith("("))) for e in entries}
+
+    def rtos(self, name, size="100", big=8, more=""):
+        """A linked image with one task."""
+        head = self.compile(name, a=f"""volatile int n; int memory[400];
+            __attribute__((noipa)) void xTaskCreate(void (*f)(void *), const char *name, unsigned depth) {{ n = (int)f + depth; }}
+            void job(void *p) {{ volatile char b[{big}]; for (;;) b[n] = n; }} {more}
+            int main(void) {{ xTaskCreate(job, "j", {size}); return 0; }}""")
+        subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-nostdlib", "-Wl,-emain", "a.o", "-o", "app.elf"],
+                       cwd=head, check=True)
+        return head
+
+    def test_image_budget_follows_the_code(self):
+        config = parse_config('libraries = ["app.elf"]\n[[entry]]\nname = "job"\nbudget = "image"\n')
+        base, smaller, unknown = self.rtos("b", 100, 200), self.rtos("s", 60, 200), self.rtos("u", "n", 200)
+        report = compare(base, smaller, config)
+        entry, text = report.entries[0], markdown(report)
+        self.assertEqual((entry.base_budget, entry.budget, entry.delta, entry.problems),
+                         (400, 240, 0, [f"{entry.head.bytes - 240} bytes over budget"]))
+        self.assertIn("| 0 | 400 → 240 | ❌ over budget |", text)
+        self.assertIn("- 📏 Its stack went from 400 to 240 bytes", text)
+        self.assertEqual(compare(smaller, base, config).entries[0].status, "resized")
+        lost = compare(base, unknown, config)
+        self.assertTrue(lost.failed)
+        self.assertIn("no longer found", lost.entries[0].problems[0])
+        never = compare(None, unknown, config)
+        self.assertFalse(never.failed)
+        self.assertTrue(any("'job' was not found in the image" in w for w in never.warnings))
+        with self.assertRaisesRegex(StackDiffError, "needs the linked ELF"):
+            parse_config('[[entry]]\nname = "job"\nbudget = "image"\n')
+
+    def test_without_a_config_the_image_tells_what_to_compare(self):
+        base = self.rtos("b", 100)
+        head = self.rtos("h", 60, 200, more="void other(void *p) { for (;;) n++; } void add(void) { xTaskCreate(other, 0, 50); }")
+        code, text = self.run_without_config("diff", str(base), str(head))
+        self.assertEqual(code, 0)  # it only tells
+        self.assertRegex(text, r"\| `job` \| 8[08] \| 2\d\d \| \+\d+ \| 400 → 240 \| ❌ over budget \|")
+        self.assertRegex(text, r"\| `other` \| — \| \d+ \| — \| 200 \| 🆕 new \|")
+        self.assertIn("covers `main` and 2 tasks of `app.elf`", text)
+        self.assertNotIn("`add`", text)
+        code, text = self.run_without_config("report", str(self.compile("l", a="int f(void) { return 1; } int g(void) { return 2; }")))
+        self.assertIn("covers the 2 functions that nothing here calls", text)
+        code, text = self.run_without_config("diff", str(base), str(head), "-c", "none.toml")
+        self.assertEqual(code, 2)
+
+    def run_without_config(self, *arguments):
+        repository = Path(__file__).resolve().parent.parent
+        done = subprocess.run([sys.executable, "-m", "stackdiff", *arguments], cwd=self.root, capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": str(repository)})
+        return done.returncode, done.stdout
+
     def test_init_reads_task_stack_sizes_from_the_image(self):
         source = """typedef void (*fn)(void *); typedef unsigned u32; volatile u32 n; int memory[3][512];
             #define N __attribute__((noinline))
@@ -668,8 +723,7 @@ class ObjectTests(Case):
                 subprocess.run([*gcc, "-nostdlib", "-Wl,-emain", "-Wl,-Ttext=0x8000000", "-Wl,-Tdata=0x20000000",
                                 "-Wl,--defsym=_Min_Stack_Size=0x400", "a.o", "-o", "app.elf"], cwd=head, check=True)
                 text, summary = starter(str(head), [])
-                entries = {e.name: (e.budget, e.overhead) for e in parse_config(text).entries}
-                tasks = {name: entries[name] for name in ("small", "large", "unknown", "zephyr", "once")}
+                tasks = {name: self.stacks(head, text)[name] for name in ("small", "large", "unknown", "zephyr", "once")}
                 self.assertEqual(tasks, {"small": (512, 80), "large": (400, 80), "unknown": (None, 80), "zephyr": (640, 36),
                                          "once": (None, 0) if flags == ["-flto"] else (768, 36)})
                 self.assertIn("# budget = 1024", text)
@@ -685,8 +739,8 @@ class ObjectTests(Case):
             void start(int which) {{ switch (which) {{ {cases} }} n = 1; }} int main(void) {{ start(n); return 0; }}""")
         subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-nostdlib", "-Wl,-emain", "a.o", "-o", "app.elf"],
                        cwd=head, check=True)
-        budgets = {e.name: e.budget for e in parse_config(starter(str(head), [])[0]).entries}
-        self.assertEqual([budgets[f"t{n}"] for n in range(6)], [400 + 200 * n for n in range(6)])
+        stacks = self.stacks(head, starter(str(head), [])[0])
+        self.assertEqual([stacks[f"t{n}"][0] for n in range(6)], [400 + 200 * n for n in range(6)])
 
     def test_init_counts_fpu_registers_only_where_they_are_used(self):
         source = """float sinf(float); volatile int n; volatile float x; int memory[3][400];
@@ -702,10 +756,11 @@ class ObjectTests(Case):
                 subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", *extra, "-nostartfiles", "-specs=nosys.specs",
                                 "-Wl,-emain", "a.o", "-lm", "-o", "app.elf"], cwd=head, check=True, capture_output=True)
                 text, summary = starter(str(head), [])
-                self.assertEqual({e.name: e.fpu_overhead for e in parse_config(text).entries if e.overhead},
-                                 dict.fromkeys(("whole", "part", "angle"), 136 if abi == "hard" else 0))
+                stacks = self.stacks(head, text)
+                self.assertEqual([stacks[name] for name in ("whole", "part")], [(400, 80), (400, 216 if abi == "hard" else 80)])
                 for name, need in needs.items():
                     self.assertRegex(summary, rf"\n  {name} +{need} +of +400 .*%\n")
+                self.assertRegex(markdown(compare(None, head, parse_config(text))), r"ℹ️ 4\d\d of these bytes .* above 201 radians")
                 self.assertRegex(summary, r"\n  angle .*  \*\n(?s:.*)\n\* includes __kernel_rem_pio2f,")
 
     def test_fpu_registers_count_from_the_first_use(self):

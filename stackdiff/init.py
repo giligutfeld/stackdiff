@@ -10,17 +10,14 @@ from textwrap import shorten
 from . import StackDiffError
 from .analyze import Analysis, Finding
 from .build import Function
-from .config import Assumption, Config
+from .config import IMAGE, Assumption, Config, Entry
 from .library import load
 from .newlib import ASSERT, LARGE_ANGLES
-from .tasks import Task
+from .stacks import EXCEPTION, images, task_stacks
 
 _UNKNOWNS = 25
 _SITES = 40  # pointer calls one answer can sensibly cover
 _SHOWN = 12
-_EXCEPTION = 36, 72  # what an interrupt puts on the stack it interrupts; and what more if the FPU was used
-_SWITCH = 36, 64  # what a task switch adds, except where the RTOS keeps it elsewhere
-_TOP = 8  # what such an RTOS leaves unused at the start of a stack
 _CALLERS = 3  # how many make a function that never returns look like a failure handler
 _FAILURE = re.compile(r"assert|panic|fatal|^abort|error_?handler", re.I)
 _INTERRUPT = re.compile(r"(?:Handler|_IRQ|_isr|_ISR)$|^isr_|^ISR_")
@@ -32,6 +29,7 @@ _GROUPS = (  # title and how many to list
     ("Address used only in tables: mostly callbacks", 15),
     ("Used by nothing here: called from assembly, or unused", 10),
 )
+_KINDS = (1, "task"), (2, "interrupt handler")
 _ANSWER = {
     "recursion": "recursion = ?   # most times it can be on the stack at once",
     "indirect": "calls = [\"?\"]   # every function the pointer can reach",
@@ -98,29 +96,6 @@ def _failures(analysis: Analysis) -> list[tuple[int, Function]]:
     return sorted(found, key=lambda c: (-c[0], c[1].label))[:5]
 
 
-def _tasks(build, objects: list) -> dict[str, tuple[Task, int, int]]:
-    """By function id: how each RTOS task was created, what switching away from it needs on its stack, and what
-    more if it uses the FPU."""
-    found = {}
-    for obj in objects:
-        limit = 8 * any(code.stack_limit for code in obj.functions.values())  # PSPLIM is saved too
-        by_name: dict[str, list[Task]] = {}
-        for name, task in obj.tasks.items():
-            by_name.setdefault(name.partition("@")[0], []).append(task)
-        for name, tasks in by_name.items():
-            task = min(tasks, key=lambda t: t.size or 0)
-            if len({t.size for t in tasks}) > 1:  # statics that share a name
-                task = Task(None, task.source, task.creator)
-            overhead, fpu = _EXCEPTION
-            if task.creator.context:
-                overhead, fpu = overhead + _SWITCH[0] + limit + _TOP, fpu + _SWITCH[1]
-            if wrapper := task.creator.wrapper and build.find(task.creator.wrapper):
-                overhead += wrapper[0].frame
-            for symbol in build.symbols.get(name, []):
-                found[symbol.function.id] = task, overhead, fpu
-    return found
-
-
 def _usage(rows: list[tuple[str, int, bool, int]], rare: dict[str, str]) -> str:
     """The tasks that come closest to the end of their stack. rare: which of them reach a function of LARGE_ANGLES."""
     rows = sorted(rows, key=lambda r: -r[1] / r[3])
@@ -138,39 +113,41 @@ def _usage(rows: list[tuple[str, int, bool, int]], rare: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
-def starter(root: str, libraries: list[str]) -> tuple[str, str]:
-    """Return the text of the config and a one-line summary."""
-    images = [] if libraries else [p.relative_to(root).as_posix() for p in _linked_images(Path(root))]
-    config = Config(libraries=libraries or (images if len(images) == 1 else []))
-    build = load(root, config)
-    asserts = [ASSERT] if f"external::{ASSERT}" in build.functions or any(f.library for f in build.find(ASSERT)) else []
-    config.assume = {name: Assumption(stack=0) for name in asserts}
-    analysis = Analysis(build, config)
-    if own := [_name(analysis, f) for _, f in _failures(analysis) if "assert" in f.name.lower()]:
-        asserts += own
-        config.assume = {name: Assumption(stack=0) for name in asserts}
-        analysis = Analysis(build, config)
-    linker = analysis.build.linker
-    roots = analysis.roots()
-    # The table itself can come from assembly or a library; the linked image shows it either way.
-    linked = {id(obj): obj for sources in (linker.exported.values() if linker else ())
-              for _, obj, _ in sources if obj.linked}.values()
-    handlers = {name for obj in linked for name in obj.vectors}
-    build.vectors.update(f.id for f in roots if f.name in handlers and f.binding != "local")
-    tasks = _tasks(build, list(linked))
-    fpu = any(f.fpu for f in build.functions.values())
-    main_stack = next((obj.main_stack for obj in linked if obj.main_stack), None)
-    if linked:
-        roots = [f for f in roots if f.name in linker.exported or f.name in linker.private] or roots
-    roots += [s.function for s in build.symbols.get("main", []) if s.function not in roots and s.binding == "global"]
-    roots += [f for f in build.functions.values() if f.id in tasks and f not in roots]
-    if not roots:
-        raise StackDiffError("found no function that nothing calls; list the entry points by hand")
+class _Survey:
+    """What a build shows without any configuration."""
 
-    def group(function: Function) -> int:
+    def __init__(self, root: str, libraries: list[str]):
+        self.images = [] if libraries else [p.relative_to(root).as_posix() for p in _linked_images(Path(root))]
+        self.config = config = Config(libraries=libraries or (self.images if len(self.images) == 1 else []))
+        self.build = build = load(root, config)
+        self.asserts = [ASSERT] if f"external::{ASSERT}" in build.functions or any(f.library for f in build.find(ASSERT)) else []
+        config.assume = {name: Assumption(stack=0) for name in self.asserts}
+        self.analysis = analysis = Analysis(build, config)
+        if own := [_name(analysis, f) for _, f in _failures(analysis) if "assert" in f.name.lower()]:
+            self.asserts += own
+            config.assume = {name: Assumption(stack=0) for name in self.asserts}
+            self.analysis = analysis = Analysis(build, config)
+        roots = analysis.roots()
+        self.linked = images(build)
+        # The table itself can come from assembly or a library; the linked image shows it either way.
+        handlers = {name for obj in self.linked for name in obj.vectors}
+        build.vectors.update(f.id for f in roots if f.name in handlers and f.binding != "local")
+        self.tasks = task_stacks(build)
+        if self.linked:
+            linker = build.linker
+            roots = [f for f in roots if f.name in linker.exported or f.name in linker.private] or roots
+        roots += [s.function for s in build.symbols.get("main", []) if s.function not in roots and s.binding == "global"]
+        roots += [f for f in build.functions.values() if f.id in self.tasks and f not in roots]
+        if not roots:
+            raise StackDiffError("found no function that nothing calls; list the entry points by hand")
+        self.roots = sorted(roots, key=lambda f: (self.group(f), -analysis.best[f.id][0], f.label))
+
+    def group(self, function: Function) -> int:
+        """Index in _GROUPS."""
+        build = self.build
         if function.name == "main":
             return 0
-        if function.id in tasks:
+        if function.id in self.tasks:
             return 1
         if function.id in build.vectors or not build.vectors and _INTERRUPT.search(function.name):
             return 2
@@ -178,29 +155,65 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
             return 1 if function.id in build.endless else 3
         return 4 if function.id in build.taken else 5
 
-    roots.sort(key=lambda f: (group(f), -analysis.best[f.id][0], f.label))
+
+def automatic(root: str, libraries: list[str]) -> tuple[Config, Analysis]:
+    """What to compare when there is no config: with a linked image, what it runs; else all that nothing calls."""
+    survey = _Survey(root, libraries)
+    config, analysis = survey.config, survey.analysis
+    entries, count = {}, Counter()
+    for function in survey.roots:
+        group, name = survey.group(function), _name(analysis, function)
+        if name not in entries and (group <= 2 or not survey.linked):
+            entries[name] = Entry(name, IMAGE if function.id in survey.tasks else None)
+            count[group] += 1
+    config.entries, config.fail_on = list(entries.values()), []
+    if survey.linked:
+        parts = ["`main`"] * count[0] + [f"{count[n]} {what}{'s' * (count[n] > 1)}" for n, what in _KINDS if count[n]]
+        covered = f"{' and '.join([', '.join(parts[:-1]), parts[-1]][len(parts) < 2:])} of `{config.libraries[0]}`"
+    else:
+        covered = f"the {len(entries)} functions that nothing here calls"
+    config.origin = (f"There is no configuration, so this covers {covered}, and nothing fails the check. "
+                     "`stackdiff init` writes a configuration to start from.")
+    if len(survey.images) > 1:
+        config.origin += f" Several linked images were found; `--library` chooses one, such as `{survey.images[0]}`."
+    if survey.asserts:
+        config.origin += (" A failed assertion ends the program, so its stack is not counted: "
+                          + ", ".join(f"`{name}`" for name in survey.asserts) + ".")
+    return config, analysis
+
+
+def starter(root: str, libraries: list[str]) -> tuple[str, str]:
+    """Return the text of the config and a one-line summary."""
+    survey = _Survey(root, libraries)
+    config, build, analysis, roots, tasks, group = (
+        survey.config, survey.build, survey.analysis, survey.roots, survey.tasks, survey.group)
+    fpu = any(f.fpu for f in build.functions.values())
+    main_stack = next((obj.main_stack for obj in survey.linked if obj.main_stack), None)
     sizes = Counter(map(group, roots))
     lines = ["# Written by 'stackdiff init'. Every value here is a starting point to review.", ""]
     if libraries:
         lines += ["# Library functions are measured from these. Relative paths start at each build directory.",
                   f"libraries = [{', '.join(_quoted(p) for p in libraries)}]", ""]
-    elif len(images) == 1:
+    elif len(survey.images) == 1:
         lines += ["# The linked image in each build directory: library functions are measured from it.",
-                  f"libraries = [{_quoted(images[0])}]", ""]
-    elif images:
+                  f"libraries = [{_quoted(survey.images[0])}]", ""]
+    elif survey.images:
         lines += ["# Several linked images were found. Name one to measure library functions.",
-                  *(f"# libraries = [{_quoted(p)}]" for p in images[:10]), ""]
+                  *(f"# libraries = [{_quoted(p)}]" for p in survey.images[:10]), ""]
     else:
         lines += ["# Name the linked ELF, or libc.a and libgcc.a, to measure library functions.",
                   '# libraries = ["firmware.elf"]', ""]
 
-    if asserts:
+    if survey.asserts:
         lines += ["# A failed assertion ends the program, so the stack it needs to print its message is left out.",
                   "# Delete this to count it, for example if the program can continue."]
-        for name in asserts:
+        for name in survey.asserts:
             lines += [f"[assume.{_quoted(name)}]", "stack = 0", ""]
     lines += ["# Functions that nothing calls directly. Keep main, tasks and interrupt handlers, delete the rest,",
               "# and set each budget to the size of the stack it runs on.", ""]
+    if any(task.size for task in tasks.values()):
+        lines += ['# budget = "image" is the size that each build itself gives the task, so it follows the code. It also adds',
+                  "# what the RTOS saves on that stack when the task is preempted, unless there is an 'overhead'.", ""]
     blocked: dict[tuple[str, str], tuple[Finding, set[int]]] = {}
     complete, previous, listed = 0, None, 0
     usage: list[tuple[str, int, bool, int]] = []
@@ -221,25 +234,26 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
         name, need, more = _name(analysis, function), analysis.best[function.id][0], " + ?" if findings else ""
         lines += ["[[entry]]", f"name = {_quoted(name)}"]
         if task := tasks.get(function.id):
-            size, overhead, more_fpu = task[0].size, *task[1:]
-            need += overhead + (more_fpu if fpu and analysis.fpu_user([function.id]) else 0)
-            lines += [f"budget = {size}  # from {task[0].source}; now {need}{more}" if size else
-                      f"# budget = ?     # {task[0].source} gets a size that is not a constant; now {need}{more}",
-                      f"overhead = {overhead}  # the RTOS's own use of this stack, mostly registers saved when the task is preempted"]
-            if fpu:
-                lines.append(f"fpu_overhead = {more_fpu}  # more registers, counted only if something reached from here uses the FPU")
+            size = task.size
+            need += task.overhead + (task.fpu_overhead if analysis.fpu_user([function.id]) else 0)
             if size:
+                lines.append(f'budget = "image"  # {size}, from {task.source}; now {need}{more}')
                 usage.append((name, need, bool(findings), size))
                 chain = {build.functions[key].name for key, *_ in analysis.best[function.id][1]}
                 rare.update((name, deep) for deep in chain & LARGE_ANGLES.keys())
+            else:
+                lines += [f"# budget = ?     # {task.source} gets a size that is not a constant; now {need}{more}",
+                          f"overhead = {task.overhead}  # the RTOS's own use of this stack, mostly registers saved when the task is preempted"]
+                if fpu:
+                    lines.append(f"fpu_overhead = {task.fpu_overhead}  # more registers, if something reached from here uses the FPU")
         else:
             lines.append(f"# budget = {main_stack if previous == 0 and main_stack else '?'}     # now {need}{more}")
         if previous == 0 and main_stack:
             lines[-1] += "; the linker script sets this size, and interrupts use the same stack"
         if previous == 2:
-            lines.append(f"# overhead = {_EXCEPTION[0]}  # exception frame, if interrupts can interrupt this one")
+            lines.append(f"# overhead = {EXCEPTION[0]}  # exception frame, if interrupts can interrupt this one")
             if fpu:
-                lines.append(f"# fpu_overhead = {_EXCEPTION[1]}")
+                lines.append(f"# fpu_overhead = {EXCEPTION[1]}")
         lines.append("")
 
     if failures := _failures(analysis):
@@ -279,6 +293,6 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
                + (f"; library functions measured from {', '.join(config.libraries)}" if config.libraries else ""))
     if usage:
         summary += _usage(usage, rare)
-    if asserts:
-        summary += f"\nNot counted, because a failed assertion ends the program: {', '.join(asserts)}"
+    if survey.asserts:
+        summary += f"\nNot counted, because a failed assertion ends the program: {', '.join(survey.asserts)}"
     return "\n".join(lines), summary
