@@ -154,7 +154,7 @@ def markdown(report: Report) -> str:
         title = "❔ Stack usage has new unknowns"
     else:
         title = "✅ Stack usage did not grow"
-    lines = [MARKER, f"## {title}", ""]
+    lines = [MARKER, f"## {title}", ""] + [report.origin, ""] * bool(report.origin)
     header = ["| Entry point | Base | Head | Change | Budget | |", "|---|--:|--:|--:|--:|---|"]
     if report.single:
         header = ["| Entry point | Stack | Budget | |", "|---|--:|--:|---|"]
@@ -169,8 +169,6 @@ def markdown(report: Report) -> str:
                   "so staying within budget is not proven.", ""]
     if report.measured:
         lines += [f"{report.measured} library function(s) in these totals were measured from machine code.", ""]
-    if report.origin:
-        lines += [report.origin, ""]
     reasons: dict[tuple, list[EntryDiff]] = {}
     for number, item in enumerate(interesting):
         reasons.setdefault((number,) if report.single else _same_reason(item), []).append(item)
