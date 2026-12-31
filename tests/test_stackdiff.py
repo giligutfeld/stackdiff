@@ -882,14 +882,16 @@ class ObjectTests(Case):
                 int main(void) { return print(small, 1) + ((int (*)(put *, int))(table[0] + 1))(large, 1); }""",
         }
         open_ |= {
-            "chosen by setjmp": """void __aeabi_unwind_cpp_pr0(void) {} int setjmp(void *); void longjmp(void *, int); long long context[30]; put *const table[] = { small, large };
+            "chosen by setjmp": """void __aeabi_unwind_cpp_pr0(void) {} int setjmp(void *); void longjmp(void *, int);
+                long long context[30]; put *const table[] = { small, large };
                 N int run(void) { int again = setjmp(context); int r = table[again](1); if (!again) longjmp(context, 1); return r + 1; }
                 int main(void) { return run() + 1; }""",
             "read through address 0": """struct driver { int id; put *out; } const uart = { 7, small };
                 __asm(".pushsection .vectors, \\"a\\"\\n.word 0x20001000, large\\n.popsection");
                 N int print(const struct driver *d) { return d->out(1) + 1; } int main(void) { return print(&uart) + print(0); }""",
         }
-        linking = {"called through its even address": ("-Wl,--defsym=even=ADDR(.print)",), "read through address 0": ("-Wl,--section-start=.vectors=0",),
+        linking = {"called through its even address": ("-Wl,--section-start=.print=0x40000,--defsym=even=0x40000",),
+                   "read through address 0": ("-Wl,--section-start=.vectors=0",),
                    "chosen by setjmp": ("-Wl,-u,setjmp,-u,longjmp", "-lc")}
         for name, source in open_.items():
             with self.subTest(name):

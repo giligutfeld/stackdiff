@@ -16,7 +16,7 @@ not used.
 |---|--:|--:|--:|
 | `tests/fuzz.py 400 5000`: stack use of random call graphs, structs, tail calls, assembly, recursion | 400 programs | 400 ¹ | 0 |
 | `tests/callbacks_check.py 150 9000`: targets of function pointers, 4 cores × 7 optimisation levels | 4,200 builds | 815 | 0 |
-| `tests/tasks_check.py 150 1000`: task stack sizes behind random wrappers | 15,456 sizes | 13,442 | 0 |
+| `tests/tasks_check.py 150 1000`: task stack sizes behind random wrappers | 15,456 sizes | 12,557 | 0 |
 | `tests/library_check.py`: newlib and newlib-nano functions | 695 measurements | 672 | 0 |
 
 ¹ 225 of them after answering an unknown, as a user would, for example with the depth of a recursion.
@@ -27,9 +27,9 @@ not used.
 - To see whether this check can fail, parts of the analysis were disabled on purpose. Each time it reported errors:
   reading writable memory as if it were constant (100 errors in 25 programs), assuming that all callers are known (6), and
   ignoring that a stack address was passed on (44).
-- Task sizes: here "complete" means that a size was found and "wrong" that it differs from the source. 1,200 of the
-  cases use a size that is not a constant and were correctly left open. The other 814 were not found, all but 2 of them
-  in LTO builds.
+- Task sizes: here "complete" means that a size was found and "wrong" that it differs from the source. In 2,160
+  cases only the running program knows the size or the task, and all of them were left open. The other 739 were not found,
+  710 of them in LTO builds.
 
 ### Open-source code in QEMU
 
@@ -107,7 +107,7 @@ GCC's two outputs agree with each other: 29,939 frames in `.ci` files are the sa
 | Betaflight STM32F405 (no RTOS) | 57 | 12 | — | 8 s |
 | TinyUSB `cdc_msc_freertos`, STM32F407 | 15 | 7 | 6 of 6 | 2 s |
 | MicroPython, QEMU port | 11 | 1 | — | 2 s |
-| Zephyr shell | 15 | 2 | 6 of 6 | 1 s |
+| Zephyr shell | 16 | 2 | 6 of 6 | 1 s |
 
 **The third column is the main limitation.** In real firmware most entry points reach a callback that is stored in RAM,
 recursion or assembly. The change between two builds is still shown, and new unknowns are reported, but a total with
@@ -123,13 +123,48 @@ that it overflows.
 
 `tools/history.py` builds every commit that touches the sources and compares it with the one before it.
 
-@@HISTORY@@
+| Project | Commits compared | Grew | New unknowns | Largest growth in bytes |
+|---|--:|--:|--:|---|
+| littlefs | 199 | 35 | 20 | `lfs_file_read` 168 → 552 |
+| LZ4 | 249 | 22 | 4 | `LZ4_compress_destSize_extState` 120 → 16,600 |
+| Monocypher | 148 | 13 | 9 | `crypto_x25519_inverse` 768 → 1,376 |
+| printf (eyalroz) | 142 | 11 | 2 | `printf_` 432 → 520 |
+| tinyexpr | 68 | 11 | 11 | `te_interp` 320 → 400 |
+| cJSON | 199 | 10 | 19 | `cJSON_PrintBuffered` 144 → 208 |
+| coreMQTT | 102 | 10 | 8 | `MQTT_ProcessLoop` 224 → 376 |
+| CANopenNode | 84 | 9 | 0 | `CO_process_TPDO` 104 → 132 |
+| Crazyflie ³ | 119 | 9 | 5 | `crtpCommanderHighLevelTask` 816 → 1,072 |
+| Lua | 119 | 7 | 6 | `luaL_loadstring` 736 → 1,448 |
+| SPIFFS | 148 | 6 | 10 | `spiffs_obj_lu_find_free_obj_id_bitmap_v` 8 → 136 |
+| coreJSON | 42 | 5 | 1 | `JSON_SearchT` 320 → 368 |
+| micro-ecc | 149 | 5 | 7 | `uECC_decompress` 116 → 548 |
+| lwrb | 81 | 4 | 5 | `lwrb_read` 32 → 56 |
+| miniz | 148 | 4 | 0 | `mz_uncompress` 408 → 448 |
+| heatshrink | 47 | 3 | 1 | `heatshrink_encoder_poll` 608 → 616 |
+| nanopb | 149 | 3 | 3 | `pb_encode_submessage` 288 → 640 |
+| FreeRTOS kernel | 199 | 1 | 0 | `xTaskGenericNotifyWait` 88 → 96 |
+| lwIP | 119 | 1 | 0 | `ip4_input` 464 → 504 |
+| minmea | 51 | 1 | 9 | `minmea_sentence_id` 80 → 88 |
+| zlib | 149 | 1 | 2 | `inflateSync` 52 → 56 |
+| ThreadX | 37 | 0 | 0 | — |
+| **All** | **2,748** | **171** | **122** | |
 
-"Grew" counts commits where at least one entry point grew by at least one byte. The median growth is small. The large ones are
-what the tool is for: for example, the release of nanopb 1.0 doubled `pb_encode_submessage` and added recursion.
+³ Run with a version from shortly before 0.2.0. Its largest growth is pull request 1377, the example in the README.
 
-Crazyflie, run with a build from shortly before 0.2.0: 119 commits compared, 9 grew, 5 brought new unknowns, no failures.
-The largest was pull request 1377, the example in the README.
+"Grew" counts commits where at least one entry point needs more stack than before, on a Cortex-M4 at `-Os`. That is 1 commit in
+16, so most pull requests get a quiet report. Where an entry point grew, the median is 16 bytes. "New unknowns" includes those of
+entry points that are new. 70 other commits could not be built with today's compiler, and 62 are older than the
+functions that were followed. The analysis failed on none.
+
+Most entry points here are library functions with a `+ ?`, so these are changes of the known part. Three examples:
+
+- **LZ4** [`364d0b1`](https://github.com/lz4/lz4/commit/364d0b183) guards against pointers that wrap around on 32-bit targets. The
+  new helper has a 16 KB local, so `LZ4_compress_destSize_extState`, whose purpose is that the caller supplies this memory,
+  can now need 16.6 KB of stack. The path only runs if the input ends near the top of the address space.
+- **micro-ecc** [`4889c46`](https://github.com/kmackay/micro-ecc/commit/4889c463c), "Reduce code size", makes `uECC_decompress` need
+  548 bytes instead of 116.
+- **nanopb** [`afd19b7`](https://github.com/nanopb/nanopb/commit/afd19b7e9), the merge of the 1.0 development version, more than
+  doubles `pb_encode_submessage` and adds a recursion.
 
 ## Reproduce
 
