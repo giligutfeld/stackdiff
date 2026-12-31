@@ -156,6 +156,9 @@ def _excluded(path: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
 
 
+NO_DATA = "library or assembly"
+
+
 def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
     """Register object symbols that the compiler's call graph does not mention."""
     done: dict[str, Function] = {}
@@ -176,7 +179,7 @@ def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
                 function = Function(f"{unit}::{representative}", name, name, "", 0, code.binding)
                 source = unit.rsplit("/", 1)[-1]
                 if obj.linked:
-                    function.unknowns.add(Unknown("external", name, "library or assembly"))
+                    function.unknowns.add(Unknown("external", name, NO_DATA))
                 elif obj.compiler and not orphans and len(names) == len(obj.functions):
                     detail = f"{source} was compiled without -fcallgraph-info=su"
                     function.unknowns.add(Unknown("external", name, detail))
@@ -347,7 +350,7 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
             missing = f"external::{name}"
             if missing not in functions:
                 functions[missing] = Function(missing, name, name, "", 0, "global")
-                functions[missing].unknowns.add(Unknown("external", name, "library or assembly"))
+                functions[missing].unknowns.add(Unknown("external", name, NO_DATA))
             targets = [functions[missing]]
         for target in targets:
             for edge in function.edges:

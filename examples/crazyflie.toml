@@ -1,0 +1,198 @@
+# Bitcraze Crazyflie 2.x (FreeRTOS, 561 source files), written from commit 39086657.
+# Each budget is the size of the static stack that the firmware gives the task.
+# overhead: FreeRTOS saves up to 208 bytes on a preempted task's own stack, FPU state included.
+# Build: make cf2_defconfig && make EXTRA_CFLAGS="-fstack-usage -fcallgraph-info=su"
+libraries = ["cf2.elf"]
+
+# A failed assertion stops the motors and resets, so its stack is left out.
+[assume.assertFail]
+stack = 0
+
+# Who the function pointers reach. Read from the source; some pointers are still unanswered.
+[assume."eprintf.c:*"]
+calls = ["consolePutchar", "uart1Putchar", "uart2Putchar"]
+[assume.motorsInit]
+calls = ["TIM_OC*Init", "TIM_OC*PreloadConfig"]
+[assume."motors.c:*"]
+calls = ["TIM_SetCompare*"]
+[assume.eventTrigger]
+calls = ["usddeckEventtriggerCallback"]
+[assume.paramNotifyChanged]
+calls = ["*ParamCallback", "*CallBack", "doReformat", "radioBlLockChanged"]
+[assume.paramSetterAccepts]
+calls = ["reformatSetter", "radioBlLockSetter"]
+[assume."paramGetDefaultValue*"]
+calls = []  # no parameter of this build has a getter
+[assume.paramPersistentGetState]
+calls = []
+[assume."controller*.c:*"]
+calls = []
+[assume.controllerInit]
+calls = ["controller*Init"]
+[assume.controllerTest]
+calls = ["controller*Test"]
+[assume.controller]
+calls = ["controllerPid", "controllerMellingerFirmware", "controllerINDI", "controllerBrescianini", "controllerLeeFirmware"]
+[assume.stateEstimatorSwitchTo]
+calls = ["estimatorKalmanInit", "estimatorComplementaryInit"]
+[assume.stateEstimatorTest]
+calls = ["estimatorKalmanTest", "estimatorComplementaryTest"]
+[assume.stateEstimator]
+calls = ["estimatorKalman", "estimatorComplementary"]
+[assume.kalmanCoreUpdateWithSweepAngles]
+calls = ["lighthouseCalibrationMeasurementModelLh*"]
+[assume.lighthouseCalibrationApply]
+calls = ["idealToDistortedV*"]
+[assume.sensorsInit]
+calls = ["sensorsBmi088Bmp3xxInit_*", "sensorsMpu9250Lps25hInit"]
+[assume.sensorsTest]
+calls = ["sensorsBmi088Bmp3xxTest", "sensorsMpu9250Lps25hTest"]
+[assume.sensorsAcquire]
+calls = ["sensors*Acquire"]
+[assume.sensorsAreCalibrated]
+calls = ["sensors*AreCalibrated"]
+[assume.sensorsWaitDataReady]
+calls = ["sensors*WaitDataReady"]
+[assume.sensorsSetAccMode]
+calls = ["sensors*SetAccMode"]
+[assume."sensorsRead*"]
+calls = ["sensors*xxRead*", "sensors*25hRead*"]
+[assume."bmi088_*"]
+calls = ["bmi088_burst_*", "spi_burst_*", "bmi088_ms_delay"]
+[assume."bmp3.c:*"]
+calls = ["bmi088_burst_*", "bmi088_ms_delay"]
+[assume."kve*.c:*"]
+calls = ["readEeprom", "writeEeprom", "flushEeprom"]
+[assume.kveForeach]
+calls = ["readEeprom", "persistentParamFromStorage", "collectOrphan"]
+[assume.crtpIsConnected]
+calls = ["radiolinkIsConnected", "cpxlinkIsConnected"]
+[assume.crtpTxTask]
+calls = ["*linkSendPacket", "radiolinkSendCRTPPacket", "crtp.c:nopFunc"]
+[assume.crtpRxTask]
+calls = ["*linkReceivePacket", "radiolinkReceiveCRTPPacket", "crtp.c:nopFunc", "locSrvCrtpCB", "commanderCrtpCB", "crtpSupervisorCB", "crtp_apiservice.c:onPacket", "consoleCrtpCallback"]
+[assume.crtpSetLink]
+calls = ["*linkSetEnable", "crtp.c:nopFunc"]
+[assume.__kernel_rem_pio2f]
+stack = 0  # newlib only calls it above about 201 radians; assumes no angle here is ever that large
+[assume.radiolinkSyslinkDispatch]
+calls = ["*p2pcallbackHandler*", "dtrP2PIncomingHandler"]
+[assume."mem.c:*"]
+calls = ["handle*mem*", "handle*Mem*", "owMemory*", "deckctrlMemory*"]
+[assume."deck_supervisor.c:*"]
+calls = []
+
+[[entry]]
+name = "apiserviceLocalTask"
+budget = 1800
+overhead = 208
+
+[[entry]]
+name = "bcCamUartTask"
+budget = 2400
+overhead = 208
+
+[[entry]]
+name = "crtpApiserviceTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "crtpCommanderHighLevelTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "crtpRxTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "crtpSrvTask"
+budget = 600
+overhead = 208
+
+[[entry]]
+name = "crtpTxTask"
+budget = 600
+overhead = 208
+
+[[entry]]
+name = "kalmanTask"
+budget = 1800
+overhead = 208
+
+[[entry]]
+name = "logTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "memTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "paramTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "passthroughTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "platformSrvTask"
+budget = 600
+overhead = 208
+
+[[entry]]
+name = "pmTask"
+budget = 600
+overhead = 208
+
+[[entry]]
+name = "rateSupervisorTask"
+budget = 600
+overhead = 208
+
+[[entry]]
+name = "sensors_bmi088_bmp3xx.c:sensorsTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "sensors_mpu9250_lps25h.c:sensorsTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "stabilizerTask"
+budget = 1800
+overhead = 208
+
+[[entry]]
+name = "supervisorTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "syslink2ApiserviceTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "syslinkTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "systemTask"
+budget = 1200
+overhead = 208
+
+[[entry]]
+name = "workerTask"
+budget = 1200
+overhead = 208

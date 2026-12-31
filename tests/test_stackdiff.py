@@ -481,6 +481,23 @@ class ObjectTests(Case):
         self.assertEqual([(c.label, c.delta) for c in entry.causes], [("f", 96)])
         self.assertEqual(self.kinds(entry.head), set())
 
+    def test_library_functions_are_measured_with_link_time_optimisation(self):
+        head = self.root / "h"
+        head.mkdir()
+        (head / "a.c").write_text("""#include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            int cmp(const void *a, const void *b) { return *(const char *)a - *(const char *)b; }
+            int main(int n, char **v) { char b[64]; memset(b, n, sizeof b); qsort(v[0], n, 1, cmp);
+                return snprintf(b, sizeof b, "%d", n) + b[1]; }""")
+        flags = ["-mcpu=cortex-m4", "-mthumb", "-Os", "-flto", "-fstack-usage", "-fcallgraph-info=su"]
+        subprocess.run(["arm-none-eabi-gcc", *flags, "--specs=nano.specs", "--specs=nosys.specs", "a.c", "-o", "app.elf"],
+                       cwd=head, check=True, stderr=subprocess.DEVNULL)
+        entry = self.entry(head, config='libraries = ["app.elf"]\n' + MAIN)
+        self.assertNotIn("external", self.kinds(entry.head))
+        self.assertTrue(any("printf" in step.label for step in entry.head.chain))
+        self.assertIn("external", self.kinds(self.entry(head).head))
+
     def test_library_code_that_cannot_be_measured_stays_unknown(self):
         for name, body in (("loop", "1: push {r0}\n subs r0, #1\n bne 1b\n mov sp, r1\n bx lr"),
                            ("alloca", "sub sp, r0\n bx lr"), ("pointer", "bx r0")):

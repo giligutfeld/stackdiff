@@ -112,5 +112,7 @@ def parse_config(text: str) -> Config:
 def load_config(path: str | Path) -> Config:
     try:
         return parse_config(Path(path).read_text("utf-8"))
+    except FileNotFoundError:
+        raise StackDiffError(f"no config at {path}; 'stackdiff init BUILD' writes a first one") from None
     except (OSError, UnicodeDecodeError) as error:
         raise StackDiffError(f"cannot read config {path}: {error}") from None

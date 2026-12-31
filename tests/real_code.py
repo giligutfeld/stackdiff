@@ -102,8 +102,10 @@ def measure(name: str, sources: Path, flags: list[str]) -> list[dict]:
         jobs += [(HERE / "real" / f"{name}.c", folder / "test.o"), (HERE / "real" / "runtime.c", folder / "runtime.o"),
                  (folder / "tests.c", folder / "tests.o")]
         with ThreadPoolExecutor(os.cpu_count()) as pool:
-            for done in pool.map(lambda job: subprocess.run([*base, *extra, "-c", str(job[0]), "-o", str(job[1])],
-                                                            capture_output=True, text=True), jobs):
+            # libc needs the runtime's _sbrk, which link-time optimisation would drop too early.
+            for done in pool.map(lambda job: subprocess.run(
+                    [*base, *extra, *["-fno-lto"][:job[0].stem == "runtime"], "-c", str(job[0]), "-o", str(job[1])],
+                    capture_output=True, text=True), jobs):
                 if done.returncode:
                     raise SystemExit(f"{name}: {done.stderr[:1500]}")
             linked = subprocess.run([*base, "-nostartfiles", "-T", "link.ld", "-Wl,--gc-sections",

@@ -95,7 +95,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     images = [] if libraries else [p.relative_to(root).as_posix() for p in _linked_images(Path(root))]
     config = Config(libraries=libraries or (images if len(images) == 1 else []))
     build = load(root, config)
-    asserts = f"external::{ASSERT}" in build.functions
+    asserts = f"external::{ASSERT}" in build.functions or any(f.library for f in build.find(ASSERT))
     if asserts:
         config.assume[ASSERT] = Assumption(stack=0)
     analysis = Analysis(build, config)

@@ -8,7 +8,7 @@ then it stays unknown.
 from pathlib import Path
 
 from . import StackDiffError
-from .build import Build, Edge, Function, Symbol, Unknown, load_build
+from .build import NO_DATA, Build, Edge, Function, Symbol, Unknown, load_build
 from .config import Config
 from .elf import Code, ObjectFile, parse_object
 from .newlib import POINTERS
@@ -58,13 +58,22 @@ class Linker:
                 for name, code in obj.functions.items():
                     table = self.private if code.binding == "local" else self.exported
                     table.setdefault(name.partition("@")[0], []).append((f"{path.name}:{number}", obj, code))
-        self._pull([f for i, f in build.functions.items() if i.startswith("external::")])
+        # With link-time optimisation the build has already listed what only the image contains.
+        self.listed: dict[tuple[str, str], Function] = {}
+        for function in build.functions.values():
+            if function.location or not any(u.detail == NO_DATA for u in function.unknowns):
+                continue
+            found = self.exported.get(function.name) or self.private.get(function.name, [])
+            if len(found) == 1 and found[0][1].linked and not function.id.startswith("external::"):
+                self.sources[function.id] = found[0]
+                self.listed[found[0][0], found[0][2].name] = function
+        self._pull([f for i, f in build.functions.items() if i.startswith("external::") or i in self.sources])
         self._follow_newlib()
 
     def add(self, name: str) -> list[Function]:
         """Find a function by name even if nothing calls it directly."""
         if name in self.exported:
-            found = [self._external(name)]
+            found = [self._defined(name)]
         else:
             found = [self._function(*source) for source in self.private.get(name, [])]
         self._pull(found)
@@ -101,10 +110,12 @@ class Linker:
         identity = f"external::{name}"
         if identity not in self.build.functions:
             function = self.build.functions[identity] = Function(identity, name, name, "", 0, "global")
-            function.unknowns.add(Unknown("external", name, "library or assembly"))
+            function.unknowns.add(Unknown("external", name, NO_DATA))
         return self.build.functions[identity]
 
     def _function(self, unit: str, obj: ObjectFile, code: Code) -> Function:
+        if listed := self.listed.get((unit, code.name)):
+            return listed
         identity = f"{unit}::{code.name}"
         if identity not in self.build.functions:
             name = code.name.partition("@")[0]
@@ -141,6 +152,9 @@ class Linker:
         code = obj.functions.get(name)
         if code and code.binding == "local":
             return self._function(unit, obj, code)
+        return self._defined(name)
+
+    def _defined(self, name: str) -> Function:
         for binding in "global", "weak":
             for symbol in self.build.symbols.get(name, []):
                 if symbol.binding == binding:
