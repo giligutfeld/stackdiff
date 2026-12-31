@@ -842,6 +842,8 @@ class ObjectTests(Case):
                 int main(void) { return print(1, 2, 3, 4, small) + print(1, 2, 3, 4, large); }""",
             "constant driver": """struct driver { int id; put *out; } const uart = { 7, large };
                 N int print(const struct driver *d, int c) { return d->out(c) + d->id; } int main(void) { return print(&uart, 1) + 1; }""",
+            "driver from a function": """struct driver { int id; put *out; } const uart = { 7, large };
+                N const struct driver *get(void) { return &uart; } int main(void) { return get()->out(1) + 1; }""",
         }
         for name, source in proven.items():
             with self.subTest(name):
@@ -853,6 +855,8 @@ class ObjectTests(Case):
             "in RAM": "put *hook = large; N int print(int c) { return hook(c) + 1; } int main(void) { return print(1) + 1; }",
             "also called through a table": """N int print(put *p, int c) { return p(c) + 1; } int (*const volatile table[])(put *, int) = { print };
                 int main(void) { return print(small, 1) + table[n](large, 1); }""",
+            "changed through its address": """N void set(put **p) { if (n) *p = large; }
+                int main(void) { put *p = small; set(&p); return p(1) + 1; }""",
             "chosen at run time": """put *const table[] = { small, large }; N int print(put *p, int c) { return p(c) + 1; }
                 int main(void) { return print(table[n], 1) + 1; }""",
         }

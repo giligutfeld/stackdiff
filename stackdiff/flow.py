@@ -65,6 +65,7 @@ class _Access:
     registers: list[tuple[int, int]]  # register, distance from the address; for less than a word only unsigned loads
     writeback: int = 0
     index: int | None = None  # register that is added to the address
+    shift: int = 0  # ... after being shifted left
 
 
 def _access(h1: int, h2: int | None) -> _Access | None:
@@ -98,7 +99,7 @@ def _access(h1: int, h2: int | None) -> _Access | None:
         if h2 & 0x800:
             offset = (h2 & 0xFF) * (1 if h2 & 0x200 else -1)
             return _Access(load, base, offset if h2 & 0x400 else 0, size, registers, offset if h2 & 0x100 else 0)
-        return _Access(load, base, None, size, registers, index=h2 & 0xF)
+        return _Access(load, base, None, size, registers, index=h2 & 0xF, shift=h2 >> 4 & 3)
     before, up, back = h1 & 0x100, h1 & 0x80, h1 & 0x20
     if h1 & 0xFE40 == 0xE800:
         listed = [i for i in range(16) if h2 >> i & 1]
@@ -240,6 +241,7 @@ class Walk:
         data = self.data = section.data
         self.read, self.limit, self.trusting = image.word, limit, trusting
         self.clobbered = lambda pos: image.clobbered(section.address + self.leaves[pos]) if pos in self.leaves else _SCRATCH
+        self.returned = lambda pos: image.returned(section.address + self.leaves[pos]) if pos in self.leaves else None
         self.code: dict[int, tuple[int, int | None]] = {}
         self.after: dict[int, tuple[int, list[int]]] = {}  # what follows, and where else it can go
         self.leaves: dict[int, int] = {}  # position of direct calls, and jumps out of the function: where they go
@@ -355,6 +357,13 @@ class Walk:
         if access := _access(h1, h2):
             base = state.get(access.base) if access.base != 15 else None
             address = None if access.offset is None else _plus(base, access.offset)
+            index = None
+            if access.index is not None:
+                index = state.get(access.index)
+                if isinstance(index, int):
+                    address = _plus(base, index << access.shift)
+                elif isinstance(base, int) and not access.shift:
+                    address = _plus(index, base)
             if access.load:
                 if access.base == 15:
                     if value := constant({}, self.data, pos, h1, h2):
@@ -371,7 +380,7 @@ class Walk:
                     for register, distance in access.registers:
                         if register in state and register != SP:
                             new[where + distance] = state[register]
-                elif _is_stack(base) or self.careful and not self.trusting or (access.index is not None and _is_stack(state.get(access.index))):
+                elif _is_stack(base) or self.careful and not self.trusting or _is_stack(index):
                     new = _registers(new)
             if access.writeback:
                 if (value := _plus(base, access.writeback)) is not None:
@@ -382,6 +391,8 @@ class Walk:
             self.escapes |= any(_is_stack(state.get(r)) for r in range(4))
             if self.careful:
                 new = _registers(new)
+            if (value := self.returned(pos)) is not None:
+                new[0] = value
         elif lost or h2 is not None and h1 & 0xEC00 == 0xEC00:
             self.escapes |= any(_is_stack(state.get(r)) for r in _operands(h1, h2))
         if not _is_stack(new[SP]):
@@ -425,6 +436,7 @@ class Walk:
 HELPERS = {"__gnu_thumb1_case_uqi": 1, "__gnu_thumb1_case_sqi": -1, "__gnu_thumb1_case_uhi": 2,
            "__gnu_thumb1_case_shi": -2, "__gnu_thumb1_case_si": 0}
 _STATES = 4  # enough where only the origin of a pointer matters
+_GETTER = 32  # bytes of a function that only returns a constant
 _DEPTH = 12  # functions to look through for one pointer
 
 
@@ -456,6 +468,7 @@ class Image:
         self.hidden = False  # it makes addresses in ways that are not seen
         self._walks: dict[int, Walk | None] = {}
         self._clobbered: dict[int, set[int]] = {}
+        self._returned: dict[int, int | None] = {}
 
     @cached_property
     def callers(self) -> dict[int, set[tuple[int, int]]]:
@@ -514,6 +527,19 @@ class Image:
             ends = ends_flow(h1, h2) or pos in calls or h1 == 0xBF00 and ends
         self._clobbered[address] = lost & _SCRATCH if ends else _SCRATCH
         return self._clobbered[address]
+
+    def returned(self, address: int) -> int | None:
+        """The constant that a small function always returns, such as the address of a driver."""
+        if address not in self._returned:
+            self._returned[address] = None
+            section, start, end = self.functions.get(address, (None, 0, _GETTER + 1))
+            if end - start <= _GETTER and not decode(section.data, start, end, section.is_data)[2]:
+                walk = self.walk(address, 1)
+                values = {state.get(0) for pos, (h1, _) in walk.code.items() if h1 == 0x4770 for state in walk.at(pos)}
+                ends = sum(ends_flow(*code) for code in walk.code.values())
+                if len(values) == 1 and ends == 1 and not walk.leaves and isinstance(value := values.pop(), int):
+                    self._returned[address] = value
+        return self._returned[address]
 
     def walk(self, address: int, limit: int, trusting: bool = False) -> Walk:
         """Follow a function from its start, with the parts that were split off."""
