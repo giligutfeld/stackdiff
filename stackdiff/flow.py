@@ -5,11 +5,13 @@ A constant is a plain number. Any other value is described by where it comes fro
     ("add", v, n)    v + n
     ("load", v, n)   the word in memory at v + n
     ("bits", v, n, w)  w bits of v from bit n up, as after a shift or a conversion
+    ("words", v)     v * 4, the size of that many words
     ("stack", n)     n bytes above where SP is on entry
     ("return",)      the address to return to
 What is not in a state is not known.
 """
 
+import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -45,13 +47,15 @@ def _bits(value, low: int, width: int):
     return ("bits", value, low, width) if value is not None and width > 0 else None
 
 
+def _origin(value):
+    """The value without what was added to it and before it was converted."""
+    while isinstance(value, tuple) and (value[0] == "add" or value[0] == "bits" and value[2] == 0):
+        value = value[1]
+    return value
+
+
 def _is_stack(value) -> bool:
     return isinstance(value, tuple) and value[0] == "stack"
-
-
-def _base(value):
-    """The value without what was added to it."""
-    return value[1] if isinstance(value, tuple) and value[0] == "add" else value
 
 
 @dataclass
@@ -71,6 +75,8 @@ class _Access:
 def _access(h1: int, h2: int | None) -> _Access | None:
     if h2 is None:
         low, first, load = h1 & 7, h1 >> 3 & 7, bool(h1 & 0x800)
+        if h1 & 0xF800 == 0x4800:
+            return _Access(True, 15, (h1 & 0xFF) * 4, 4, [(h1 >> 8 & 7, 0)])
         if h1 & 0xF000 == 0x5000:
             kind = h1 >> 9 & 7
             return _Access(kind > 2, first, None, 4, [(low, 0)] if kind in (0, 4) else [], index=h1 >> 6 & 7)
@@ -146,6 +152,10 @@ def _moved(state: dict, data: bytes, pos: int, h1: int, h2: int | None):
         target, source, low, width = part
         value = state.get(source)
         return (target, value) if (value := None if _is_stack(value) else _bits(value, low, width)) is not None else None
+    if h1 & 0xFFC0 == 0x0080 if h2 is None else h1 & 0xFFEF == 0xEA4F and h2 & 0x70F0 == 0x0080:
+        target, source = (h1 & 7, h1 >> 3 & 7) if h2 is None else (h2 >> 8 & 0xF, h2 & 0xF)
+        value = state.get(source)
+        return (target, ("words", value)) if isinstance(value, tuple) and not _is_stack(value) else None
     amount = 0
     if h2 is None:
         low, first = h1 & 7, h1 >> 3 & 7
@@ -216,7 +226,9 @@ def _sets_flags(h1: int, h2: int | None) -> bool:
     """For an instruction in an IT block, where short forms set no flags unless they only compare."""
     if h2 is None:
         return h1 & 0xFF00 == 0x4500 or h1 & 0xFFC0 in (0x4200, 0x4280, 0x42C0) or h1 & 0xF800 == 0x2800
-    return h1 & 0xFA10 in (0xEA10, 0xF010) and not (h1 & 0xF800 == 0xF000 and h2 & 0x8000) or h1 == 0xEEF1
+    if h1 & 0xF800 == 0xF000 and h2 & 0x8000:
+        return h1 & 0xFFE0 == 0xF380  # MSR
+    return h1 & 0xFA10 in (0xEA10, 0xF010) or h1 & 0xFF90 == 0xFA10 or h1 & 0xEF10 == 0xEE10 and h2 >> 12 == 15
 
 
 def _is_return(h1: int, h2: int | None) -> bool:
@@ -247,6 +259,8 @@ class Walk:
         self.leaves: dict[int, int] = {}  # position of direct calls, and jumps out of the function: where they go
         self.escapes = False  # a pointer into the stack goes where it cannot be followed
         self.opaque = False  # there is a jump that cannot be followed
+        self.runs_on = False  # execution can leave it without a jump
+        self.fixed = trusting or not section.writable  # the constants between the code cannot change
         for start, end in parts:
             instructions, branches, calls = decode(data, start, end, section.is_data)
             positions = [pos for pos, _, _ in instructions] + [end]
@@ -298,6 +312,7 @@ class Walk:
 
         def reach(place: tuple, state: dict) -> None:
             if place[0] not in self.code:
+                self.runs_on = True
                 return
             known = self.states.setdefault(place, [])
             if state in known:
@@ -366,7 +381,7 @@ class Walk:
                     address = _plus(index, base)
             if access.load:
                 if access.base == 15:
-                    if value := constant({}, self.data, pos, h1, h2):
+                    if self.fixed and (value := constant({}, self.data, pos, h1, h2)):
                         new[value[0]] = value[1]
                 for register, distance in access.registers:
                     if register < 15 and (value := self._part(state, _plus(address, distance), access.size)) is not None:
@@ -438,6 +453,7 @@ HELPERS = {"__gnu_thumb1_case_uqi": 1, "__gnu_thumb1_case_sqi": -1, "__gnu_thumb
 _STATES = 4  # enough where only the origin of a pointer matters
 _GETTER = 32  # bytes of a function that only returns a constant
 _DEPTH = 12  # functions to look through for one pointer
+_MEMORY = re.compile("alloc|memset", re.I)
 
 
 @dataclass
@@ -465,6 +481,7 @@ class Image:
         self.branches: list[tuple[int, int, int]] = []  # direct calls and jumps: to where, from which function and position
         self.pieces: set[int] = set()  # cold parts split off from functions
         self.constants: set[int] = set()  # what registers are seen to hold
+        self.continued: set[int] = set()  # functions that the code before them runs into
         self.hidden = False  # it makes addresses in ways that are not seen
         self._walks: dict[int, Walk | None] = {}
         self._clobbered: dict[int, set[int]] = {}
@@ -488,7 +505,7 @@ class Image:
     @cached_property
     def loose(self) -> set[int]:
         """Functions that something runs which is not a call or jump of another function to their start."""
-        starts, found = sorted(self.functions), {self.entry}
+        starts, found = sorted(self.functions), {self.entry} | self.continued
         outside = [(target, None) for target in self._unnamed_calls()]
         for target, source in outside + [branch[:2] for branch in self.branches]:
             before = bisect_right(starts, target) - 1
@@ -537,7 +554,7 @@ class Image:
                 walk = self.walk(address, 1)
                 values = {state.get(0) for pos, (h1, _) in walk.code.items() if h1 == 0x4770 for state in walk.at(pos)}
                 ends = sum(ends_flow(*code) for code in walk.code.values())
-                if len(values) == 1 and ends == 1 and not walk.leaves and isinstance(value := values.pop(), int):
+                if len(values) == 1 and ends == 1 and not (walk.leaves or walk.opaque or walk.runs_on) and isinstance(value := values.pop(), int):
                     self._returned[address] = value
         return self._returned[address]
 
@@ -576,30 +593,27 @@ class Image:
                 return None
         return found
 
-    def multiplied(self, address: int, number: int, seen: frozenset = frozenset()) -> bool:
-        """Whether a function multiplies an argument by 4, as it must with a size in words."""
+    def allocates(self, address: int, number: int, seen: frozenset = frozenset()) -> bool:
+        """Whether a function reserves or fills as many words as an argument says."""
         if (address, number) in seen or len(seen) > _DEPTH or (walk := self._walk(address)) is None:
             return False
         argument, seen, section = ("arg", number), seen | {(address, number)}, self.functions[address][0]
-        for pos, (h1, h2) in walk.code.items():
-            if h2 is None:
-                source, other = (h1 >> 3 & 7 if h1 & 0xFFC0 == 0x0080 else None), None
-            elif h1 & 0xFE00 == 0xEA00 and h2 & 0x70F0 == 0x0080:
-                source, other = h2 & 0xF, h1 & 0xF
-            elif h1 & 0xFE80 == 0xF800 and h2 & 0x0FF0 == 0x0020:
-                source, other = h2 & 0xF, None
-            else:
-                source = None
-            # x + x * 4 is a step towards another factor.
-            if source is not None and any(
-                    _base(s.get(source)) == argument and (other is None or _base(s.get(other)) != argument) for s in walk.at(pos)):
-                return True
-            if (callee := walk.leaves.get(pos)) is not None:
-                for state in walk.at(pos):
-                    for n in range(ARGUMENTS):
-                        if walk.argument(state, n) == argument and self.multiplied(section.address + callee, n, seen):
-                            return True
+        for pos, callee in walk.leaves.items():
+            callee += section.address
+            memory = any(_MEMORY.search(label) for label in self.labels.get(callee, ()))
+            for state in walk.at(pos):
+                for n in range(ARGUMENTS):
+                    value = _origin(walk.argument(state, n))
+                    if value == argument and self.allocates(callee, n, seen):
+                        return True
+                    if memory and isinstance(value, tuple) and value[0] == "words" and _origin(value[1]) == argument:
+                        return True
         return False
+
+    def reads(self, address: int, number: int, offset: int) -> bool:
+        """Whether a function reads the word at this distance from where an argument points."""
+        value, walk = ("load", ("arg", number), offset), self._walk(address)
+        return walk is not None and any(value in state.values() for states in walk.states.values() for state in states)
 
     def _walk(self, address: int) -> Walk | None:
         if address not in self._walks:
@@ -618,10 +632,11 @@ class Image:
             return None
         if kind == "bits":
             return {_bits(base, *rest[1:]) for base in bases}
-        found = {base + rest[1] & _MASK for base in bases if base}  # nothing is read through a null pointer
-        if kind == "load":
-            found = {self.word(address) for address in found}
-        return None if None in found else found
+        if kind == "add":
+            return {base + rest[1] & _MASK for base in bases}
+        # A null pointer among others says that there is nothing to read. Alone it can mean address 0.
+        found = {self.word(base + rest[1] & _MASK) for base in bases if base}
+        return None if None in found or bases == {0} else found
 
     def _passed(self, function: int, number: int, active: frozenset) -> set[int] | None:
         """Every number that can arrive as this argument."""
@@ -650,13 +665,15 @@ class Image:
         """Whether every call of this function is a direct one that is known."""
         if address not in self.callers or address in self.loose:
             return False
-        pointer = address | 1
-        if {pointer, address} & self.constants:
+        pointers = {address, address | 1}
+        if pointers & self.constants:
             return False
-        low, high = pointer & 0xFFFF, pointer.to_bytes(4, "little")
-        halves = [(0xF240 | low >> 1 & 0x400 | low >> 12).to_bytes(2, "little")
-                  + (low << 4 & 0x7000 | register << 8 | low & 0xFF).to_bytes(2, "little") for register in range(15)]
-        return not any(high in s.data or s.executable and any(half in s.data for half in halves) for s in self.sections)
+        moves = [(0xF240 | low >> 1 & 0x400 | low >> 12).to_bytes(2, "little")
+                 + (low << 4 & 0x7000 | register << 8 | low & 0xFF).to_bytes(2, "little")
+                 for low in (pointer & 0xFFFF for pointer in pointers) for register in range(15)]
+        words = [pointer.to_bytes(4, "little") for pointer in pointers]
+        return not any(any(word in s.data for word in words) or s.executable and any(move in s.data for move in moves)
+                       for s in self.sections)
 
     def _unnamed_calls(self) -> set[int]:
         """What code without a symbol calls, such as labels in assembly."""

@@ -41,8 +41,9 @@ KERNEL = HEADER + """
 volatile u32 sink;
 #define N __attribute__((noinline))
 N u32 work(u32 x) { return sink += x; }
+N void *pvPortMalloc(u32 size) { sink = size; return (void *)sink; }
 N int xTaskCreate(fn f, const char *n, u16 d, void *p, u32 q, void **h)
-{ sink = (u32)f; sink = *n; sink = d * sizeof(u32); sink = (u32)p; sink = q; if (h) *h = (void *)sink; work(d); return sink; }
+{ sink = (u32)f; sink = *n; pvPortMalloc(d * sizeof(u32)); sink = (u32)p * 4; sink = q * 4; if (h) *h = (void *)sink; work(d); return sink; }
 N void *xTaskCreateStatic(fn f, const char *n, u32 d, void *p, u32 q, u32 *s, void *t)
 { for (u32 i = 0; i < d; i++) s[i] = 0xa5a5a5a5; sink = (u32)f; sink = *n; sink = (u32)p; sink = q; work(d); return t; }
 N void *osThreadNew(fn f, void *p, const attr_t *a)

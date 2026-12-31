@@ -23,6 +23,10 @@ from stackdiff.init import starter  # noqa: E402
 from stackdiff.render import as_json, markdown  # noqa: E402
 
 MAIN = '[[entry]]\nname = "main"\n'
+LTO = ["-flto"]
+if shutil.which("arm-none-eabi-gcc"):
+    if subprocess.run(["arm-none-eabi-gcc", "-dumpversion"], capture_output=True, text=True).stdout.startswith("10."):
+        LTO.append("-save-temps")  # else it deletes the stack data of the link
 
 
 def ci(functions: dict[str, object], edges: str, file: str = "a.c") -> str:
@@ -285,6 +289,18 @@ class InputTests(Case):
         (self.root / "empty").mkdir()
         self.assertEqual(main(["report", str(self.root / "empty"), "-c", str(config)]), 2)
 
+    def test_a_failure_is_not_lost_when_the_output_is_closed(self):
+        head = self.build("h", a=ci({"main": 100}, ""))
+        for budget, code in ((100, 0), (99, 1)):
+            (self.root / "stackdiff.toml").write_text(f"{MAIN}budget = {budget}\n")
+            reader, writer = os.pipe()
+            os.close(reader)
+            done = subprocess.run([sys.executable, "-m", "stackdiff", "report", str(head)], cwd=self.root, stdout=writer,
+                                  stderr=subprocess.PIPE, text=True,
+                                  env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
+            os.close(writer)
+            self.assertEqual((done.returncode, done.stderr), (code, ""))
+
     def test_init_writes_a_config_that_works_once_answered(self):
         head = self.build("h", a=ci({"main": 8, "SysTick_Handler": 40, "f": 16, "g": 24, "a.c:job": 64},
                                     "main>f f>g g>f g>*"), b=ci({"b.c:job": 32}, "", "b.c"))
@@ -514,7 +530,7 @@ class ObjectTests(Case):
             int cmp(const void *a, const void *b) { return *(const char *)a - *(const char *)b; }
             int main(int n, char **v) { char b[64]; memset(b, n, sizeof b); qsort(v[0], n, 1, cmp);
                 return snprintf(b, sizeof b, "%d", n) + b[1]; }""")
-        flags = ["-mcpu=cortex-m4", "-mthumb", "-Os", "-flto", "-fstack-usage", "-fcallgraph-info=su"]
+        flags = ["-mcpu=cortex-m4", "-mthumb", "-Os", *LTO, "-fstack-usage", "-fcallgraph-info=su"]
         subprocess.run(["arm-none-eabi-gcc", *flags, "--specs=nano.specs", "--specs=nosys.specs", "a.c", "-o", "app.elf"],
                        cwd=head, check=True, stderr=subprocess.DEVNULL)
         entry = self.entry(head, config='libraries = ["app.elf"]\n' + MAIN)
@@ -623,7 +639,7 @@ class ObjectTests(Case):
             __attribute__((section(".first"), used)) f *const table[20] = { (f *)0x20001000, reset, reset, reset, tick_isr };
             int main(void) { started = worker; hooks[n](); own(); return 0; }"""
         script = "SECTIONS { .text 0x8000000 : { KEEP(*(.first)) *(.text*) *(.rodata*) } .data 0x20000000 : { *(.data* .bss* COMMON) } }"
-        for name, flags in (("plain", []), ("lto", ["-flto"])):
+        for name, flags in (("plain", []), ("lto", LTO)):
             with self.subTest(name):
                 head = self.root / name
                 head.mkdir()
@@ -698,8 +714,9 @@ class ObjectTests(Case):
         source = """typedef void (*fn)(void *); typedef unsigned u32; volatile u32 n; int memory[3][512];
             #define N __attribute__((noinline))
             N void my_assert(const char *text) { volatile char big[900]; big[0] = *text; for (;;) n++; }
+            N void *memset(void *to, int c, unsigned long size) { n = size; return to; }
             N void xTaskCreateStatic(fn f, const char *name, u32 depth, void *p, u32 prio, void *stack, void *tcb)
-            { n = (u32)f + *name + depth * 4 + (u32)p + prio + (u32)stack + (u32)tcb; }
+            { memset(stack, 0xa5, depth * 4); n = (u32)f + *name + (u32)p + prio + (u32)tcb; }
             N void z_impl_k_thread_create(void *thread, void *stack, u32 size, fn f) { n = (u32)f + size + (u32)thread + (u32)stack; }
             void small(void *p) { if (n == 7) my_assert("a"); for (;;) n++; }
             void large(void *p) { volatile char b[600]; if (n == 9) my_assert("b"); for (;;) b[n] = n; }
@@ -713,7 +730,7 @@ class ObjectTests(Case):
                 xTaskCreateStatic(unknown, "u", n, 0, 6, memory[1], &memory[2][90]);
                 z_impl_k_thread_create(memory[1], memory[2], 768, once);
                 for (;;) n++; }"""
-        for flags in [], ["-flto"], ["-O0"]:
+        for flags in [], LTO, ["-O0"]:
             with self.subTest(flags):
                 head = self.root / "-".join(["b", *flags])
                 head.mkdir()
@@ -725,7 +742,7 @@ class ObjectTests(Case):
                 text, summary = starter(str(head), [])
                 tasks = {name: self.stacks(head, text)[name] for name in ("small", "large", "unknown", "zephyr", "once")}
                 self.assertEqual(tasks, {"small": (512, 80), "large": (400, 80), "unknown": (None, 80), "zephyr": (640, 36),
-                                         "once": (None, 0) if flags == ["-flto"] else (768, 36)})
+                                         "once": (None, 0) if flags == LTO else (768, 36)})
                 self.assertIn("# budget = 1024", text)
                 self.assertRegex(summary, r"(?s)worst first:\n  large +\d+ +of +400 +\d+%  over\n.*program: my_assert$")
                 self.assertRegex(summary, r"small +\d\d +of +512")
@@ -859,10 +876,41 @@ class ObjectTests(Case):
                 int main(void) { put *p = small; set(&p); return p(1) + 1; }""",
             "chosen at run time": """put *const table[] = { small, large }; N int print(put *p, int c) { return p(c) + 1; }
                 int main(void) { return print(table[n], 1) + 1; }""",
+            "called through its even address": """N __attribute__((section(".print"))) int print(put *p, int c) { return p(c) + 1; }
+                extern const char even;
+                const char *const volatile table[] = { &even };
+                int main(void) { return print(small, 1) + ((int (*)(put *, int))(table[0] + 1))(large, 1); }""",
         }
         for name, source in open_.items():
             with self.subTest(name):
-                self.assertEqual(self.callbacks(name.replace(" ", "_"), bodies + source)[1], {"indirect"})
+                extra = ("-Wl,--defsym=even=ADDR(.print)",) if "even" in name else ()
+                self.assertEqual(self.callbacks(name.replace(" ", "_"), bodies + source, extra=extra)[1], {"indirect"})
+
+    def test_a_callback_from_assembly_is_followed_only_when_the_image_proves_it(self):
+        start = """volatile int n; __attribute__((noipa)) int small(void) { return n; }
+            __attribute__((noipa)) int large(void) { volatile char b[200]; b[n] = 1; return b[0]; } typedef int put(void); """
+        function = ".syntax unified\n.thumb\n.global {0}\n.type {0},%function\n.thumb_func\n{0}:\n{1}\n.size {0},.-{0}\n"
+        run = "int run(int); int main(void) { return run(0) + 1; }"
+        condition = "ldr r3, =small\n movs r2, #0\n cmp r0, #0\n ittt eq\n ldreq r3, =large\n {}\n ldreq r3, =small\n bx r3\n .ltorg"
+        cases = {
+            "added to zero": (start + """__attribute__((noipa)) int run(unsigned x) { return ((put *)((unsigned)large + x))() + 1; }
+                int main(void) { return run(0) + 1; }""", ""),
+            "flags written": (start + run, function.format("run", condition.format("msreq APSR_nzcvq, r2"))),
+            "flags shifted": (start + run, function.format("run", condition.format("lslseq.w r2, r2, r2"))),
+            "constant in RAM": (start + "extern put *slot; int run(void); int main(void) { slot = large; return run() + 1; }",
+                                '.section .ramcode,"awx",%progbits\n' + function.format("run", "ldr r3, slot\n bx r3")
+                                + ".balign 4\n.global slot\nslot: .word small\n"),
+            "getter that runs on": (start + "put *get(int); int main(void) { return get(1)() + 1; }",
+                                    function.format("get", "cmp r0, #0\n ldr r0, 1f\n it eq\n bxeq lr")
+                                    + function.format("other", "ldr r0, 2f\n bx lr") + ".balign 4\n1: .word small\n2: .word large\n"),
+            "argument from the code before": (start + "int before(void), run(put *); int main(void) { return before() + run(small); }",
+                                              function.format("before", "ldr r0, =large") + function.format("run", "bx r0\n .ltorg")),
+        }
+        for name, (source, assembly) in cases.items():
+            with self.subTest(name):
+                head = self.link(name.replace(" ", "_"), a=source, asm=assembly)
+                depth = self.entry(head, config='libraries = ["app.elf"]\n' + MAIN).head
+                self.assertTrue(depth.bytes > 200 or "indirect" in self.kinds(depth), depth)
 
     def test_targets_from_the_config_replace_those_of_the_image(self):
         head = self.link("h", a="""volatile int n; __attribute__((noipa)) int small(int c) { return n = c; }
@@ -890,6 +938,23 @@ class ObjectTests(Case):
                 stacks = self.stacks(head, starter(str(head), [])[0])
                 self.assertEqual({name: stacks[name][0] for name in ("blink", "radio", "log_")},
                                  {"blink": 512, "radio": 1200, "log_": 2048})
+
+    def test_a_size_that_could_be_something_else_is_left_open(self):
+        cases = {
+            "changed attributes": """typedef struct { const char *name; unsigned bits; void *cb; unsigned cb_size; void *mem; unsigned size; } attr_t;
+                attr_t attr = { .size = 1024 }; N void *osThreadNew(void *f, void *p, const attr_t *a) { n = a->size; return 0; }
+                int main(void) { attr.size = 256; osThreadNew(one, 0, &attr); osThreadNew(two, 0, &attr); return n; }""",
+            "multiplied priority": """N void *pvPortMalloc(unsigned size) { n = size; return 0; }
+                static __attribute__((noinline)) int xTaskCreate(void *f, const char *name, unsigned words, void *p, unsigned priority)
+                { pvPortMalloc(words * 4); n = (unsigned)f + priority * 4; return 1; }
+                int main(void) { xTaskCreate(one, 0, 100, 0, 128); xTaskCreate(two, 0, 100, 0, 256); return n; }""",
+        }
+        for name, source in cases.items():
+            with self.subTest(name):
+                head = self.link(name.replace(" ", "_"), a="""#define N __attribute__((noipa))
+                    volatile unsigned n; void one(void *p) { for (;;) n++; } void two(void *p) { for (;;) n--; } """ + source)
+                stacks = self.stacks(head, starter(str(head), [])[0])
+                self.assertEqual({task: stacks[task][0] for task in ("one", "two")}, {"one": None, "two": None})
 
     def test_a_size_is_not_given_to_a_task_of_the_same_name(self):
         one = """static __attribute__((used)) void task(void *p) { volatile char b[%d]; for (;;) b[0]++; } int xTaskCreate(void *, const char *, unsigned);

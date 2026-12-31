@@ -132,7 +132,8 @@ class _Survey:
         self.linked = list(build.linker.images.values()) if build.linker else []
         # The table itself can come from assembly or a library; the linked image shows it either way.
         handlers = {name for obj in self.linked for name in obj.vectors}
-        build.vectors.update(f.id for f in roots if f.name in handlers and f.binding != "local")
+        build.vectors.update(f.id for f in roots if f.name in handlers and (
+            f.binding != "local" or len(build.symbols.get(f.name, [])) == 1))
         self.tasks = task_stacks(build)
         if self.linked:
             linker = build.linker

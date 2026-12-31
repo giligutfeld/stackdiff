@@ -17,6 +17,17 @@ jobs:
       - run: python -m unittest discover -s tests
       - run: python tests/fuzz.py 200
       - run: python tests/library_check.py
+      - run: python tests/callbacks_check.py 10
+      - run: python tests/tasks_check.py 10
+  real-code:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm
+      - run: python tests/real_code.py "$RUNNER_TEMP/real" littlefs cjson monocypher lz4
   action:
     runs-on: ubuntu-24.04
     steps:
@@ -28,9 +39,24 @@ jobs:
           for side in base:64 head:400; do
             mkdir "${side%:*}"
             (cd "${side%:*}" && arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -DSIZE="${side#*:}" \
-              -fstack-usage -fcallgraph-info=su -c ../main.c)
+              -fstack-usage -fcallgraph-info=su -c ../main.c &&
+              arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -nostdlib -Wl,-emain main.o -o app.elf)
           done
-          printf '[[entry]]\nname = "main"\nbudget = 256\n' > stackdiff.toml
+          printf '[[entry]]\nname = "main"\nbudget = 256\n' > config.toml
+      - id: plain
+        uses: ./
+        with:
+          base: base
+          head: head
+          comment: "false"
+      - name: Without a configuration the Action must report the growth and pass
+        env:
+          FAILED: ${{ steps.plain.outputs.failed }}
+          REPORT: ${{ steps.plain.outputs.markdown }}
+        run: |
+          test "$FAILED" = false
+          grep -F "grew for 1 of 1 entry points" "$REPORT"
+      - run: mv config.toml stackdiff.toml
       - id: diff
         continue-on-error: true
         uses: ./

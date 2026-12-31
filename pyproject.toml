@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stackdiff"
-version = "0.1.0"
+version = "0.2.0"
 description = "Show how a pull request changes worst-case stack usage on Cortex-M, and why"
 readme = "README.md"
 license = { text = "MIT" }

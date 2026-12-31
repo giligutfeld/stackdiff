@@ -475,6 +475,8 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                     image.pieces.add(origin + address)
             if code.open_end and (after := next((a for a in range(end, end + 4) if a in groups), None)):
                 code.falls_into = groups[after][0][2]
+                if result.linked and code.runs_on:
+                    image.continued.add(origin + after)
             names = [e[2] for e in groups[address]]
             for _, _, name, bind in groups[address]:
                 binding = {_LOCAL: "local", _WEAK: "weak"}.get(bind, "global")

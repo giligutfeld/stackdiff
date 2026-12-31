@@ -64,6 +64,14 @@ def _libraries(paths: list[str], root: str) -> list[str]:
     return result
 
 
+def _show(text: str) -> None:
+    """Print to an output that may be closed early: stackdiff report build | head."""
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -72,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise StackDiffError(f"{args.output} already exists")
             text, summary = starter(args.build, _libraries(args.library, args.build))
             Path(args.output).write_text(text, "utf-8")
-            print(f"wrote {args.output}: {summary}")
+            _show(f"wrote {args.output}: {summary}")
             return 0
         build = args.head if args.command == "diff" else args.build
         libraries = _libraries(args.library, build)
@@ -89,8 +97,8 @@ def main(argv: list[str] | None = None) -> int:
             for function in analysis.roots():
                 unknown = " + ?" if analysis.unknowns([function.id]) else ""
                 rows.append((analysis.best[function.id][0], unknown, function.label, function.path))
-            for size, unknown, label, location in sorted(rows, key=lambda r: (-r[0], r[2])):
-                print(f"{size:6d}{unknown:4s}  {label}  {location}")
+            _show("\n".join(f"{size:6d}{unknown:4s}  {label}  {location}"
+                            for size, unknown, label, location in sorted(rows, key=lambda r: (-r[0], r[2]))))
             return 0
         report = compare(args.base if args.command == "diff" else None, build, config, analysis)
         text = markdown(report)
@@ -99,11 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.markdown:
             Path(args.markdown).write_text(text, "utf-8")
         else:
-            print(text)
+            _show(text)
         return int(report.failed)
-    except BrokenPipeError:  # stackdiff roots build | head
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 0
     except (StackDiffError, OSError) as error:
         print(f"stackdiff: {error}", file=sys.stderr)
         return 2

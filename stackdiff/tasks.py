@@ -117,7 +117,7 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
                 tasks[name] = Task(size, source, creator)
 
     def attribute(address: int | None, seen: int | None) -> int | None:
-        return seen if seen is not None or not address else read(address + _SIZE)
+        return seen if seen is not None or not address else image.word(address + _SIZE)
 
     objects = sorted((address, address + size) for _, address, size, info, _ in symbols if info & 0xF == 1 and address and size)
 
@@ -153,15 +153,16 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
         # size if it looks like one in every call where it is known, and not like an address.
         creator = calls[0][1]
         if creator.size == _ATTRIBUTES:
-            columns = [[size if size is not None or not place else read(place + _SIZE) if room(place) >= 24 else 0
-                        for place, size in ((args[entry + n], members[entry + n]) for _, _, entry, args, members in calls)]
-                       for n in (1, 2)]
+            columns = [[attribute(args[entry + n], members[entry + n]) for _, _, entry, args, members in calls]
+                       for n in (1, 2) if image.reads(target, calls[0][2] + n, _SIZE)]
         elif creator.unit > 1:  # the copy itself shows which one is a number of words
             columns = [[args[n] and args[n] * creator.unit for *_, args, _ in calls]
-                       for n in range(ARGUMENTS) if image.multiplied(target, n)]
+                       for n in range(ARGUMENTS) if image.allocates(target, n)]
         else:
             columns = [[size and (0 if room(size) else size)
                         for size in (args[max(entry + creator.size - creator.entry, 0)] for _, _, entry, args, _ in calls)]]
+        if len({entry for _, _, entry, *_ in calls}) > 1:
+            columns = []
         columns = [c for c in columns if any(c) and all(s is None or _SURE <= s < _LIMIT and s % 4 == 0 for s in c)]
         sizes = columns[0] if len(columns) == 1 else [None] * len(calls)
         for (source, creator, entry, arguments, _), size in zip(calls, sizes):
