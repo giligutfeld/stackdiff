@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from . import StackDiffError
-from .ci import INDIRECT, parse_ci, parse_su
+from .ci import INDIRECT, StackUsage, parse_ci
 from .elf import ObjectFile, parse_object
 
 _CLONE = re.compile(r"\.(constprop|isra|part|lto_priv|localalias|cold)(\.\d+)?$")
@@ -193,13 +193,17 @@ def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
             orphan.unknowns.add(Unknown("unverified", "build", f"{orphan.name} is not in the object file"))
 
 
+# Programs that CMake compiles with the project's flags to look at the compiler.
+_PROBES = {"CompilerIdC", "CompilerIdCXX", "CMakeTmp", "CMakeScratch"}
+
+
 def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
     root = Path(root)
     if not root.is_dir():
         raise StackDiffError(f"build directory not found: {root}")
     ci_files, object_files = [], {}
     for folder, folders, names in os.walk(root):
-        folders.sort()
+        folders[:] = sorted(name for name in folders if name not in _PROBES)
         for name in sorted(names):
             path = Path(folder, name)
             relative = path.relative_to(root).as_posix()
@@ -269,8 +273,8 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
             if frame is None:
                 if usage is None:
                     su = path.with_suffix(".su")
-                    usage = parse_su(su.read_text("utf-8", "replace")) if su.exists() else {}
-                frame, qualifier = usage.get(node.location, (None, ""))
+                    usage = StackUsage(su.read_text("utf-8", "replace") if su.exists() else "")
+                frame, qualifier = usage.find(node)
             label = strip_clone(node.label)
             function = Function(
                 f"{unit_name}::{node.title}", name, label, node.location, frame or 0, binding

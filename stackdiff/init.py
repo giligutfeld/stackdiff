@@ -19,7 +19,8 @@ _UNKNOWNS = 25
 _SITES = 40  # pointer calls one answer can sensibly cover
 _SHOWN = 12
 _EXCEPTION = 36, 108  # what an interrupt puts on the stack it interrupts, without and with FPU state
-_CONTEXT = 72, 208  # ... and the registers a task switch adds
+_SWITCH = 36, 100  # what a task switch adds, except where the RTOS keeps it elsewhere
+_TOP = 8  # what such an RTOS leaves unused at the start of a stack
 _CALLERS = 3  # how many make a function that never returns look like a failure handler
 _FAILURE = re.compile(r"assert|panic|fatal|^abort|error_?handler", re.I)
 _INTERRUPT = re.compile(r"(?:Handler|_IRQ|_isr|_ISR)$|^isr_|^ISR_")
@@ -101,15 +102,20 @@ def _tasks(build, objects: list) -> dict[str, tuple[Task, int]]:
     """By function id: how each RTOS task was created, and what switching away from it needs on its stack."""
     found = {}
     for obj in objects:
-        limit = 4 * any(code.stack_limit for code in obj.functions.values())
+        fpu = obj.hard_float or any(code.saves_fpu for code in obj.functions.values())
+        limit = 8 * any(code.stack_limit for code in obj.functions.values())  # PSPLIM is saved too
         by_name: dict[str, list[Task]] = {}
         for name, task in obj.tasks.items():
             by_name.setdefault(name.partition("@")[0], []).append(task)
         for name, tasks in by_name.items():
             task = min(tasks, key=lambda t: t.size or 0)
             if len({t.size for t in tasks}) > 1:  # statics that share a name
-                task = Task(None, task.source, task.context)
-            overhead = (_CONTEXT if task.context else _EXCEPTION)[obj.hard_float] + limit * 2 * task.context
+                task = Task(None, task.source, task.creator)
+            overhead = _EXCEPTION[fpu]
+            if task.creator.context:
+                overhead += _SWITCH[fpu] + limit + _TOP
+            if wrapper := task.creator.wrapper and build.find(task.creator.wrapper):
+                overhead += wrapper[0].frame
             for symbol in build.symbols.get(name, []):
                 found[symbol.function.id] = task, overhead
     return found
@@ -212,8 +218,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
             size, overhead = task[0].size, task[1]
             lines += [f"budget = {size}  # from {task[0].source}; now {need + overhead}{more}" if size else
                       f"# budget = ?     # {task[0].source} gets a size that is not a constant; now {need + overhead}{more}",
-                      f"overhead = {overhead}  # registers saved on this stack when something preempts the task"
-                      + (", with FPU state" if overhead in (_EXCEPTION[1], _CONTEXT[1], _CONTEXT[1] + 8) else "")]
+                      f"overhead = {overhead}  # the RTOS's own use of this stack, mostly registers saved when the task is preempted"]
             if size:
                 usage.append((name, need + overhead, bool(findings), size))
         else:

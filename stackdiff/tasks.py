@@ -21,10 +21,11 @@ class Creator:
     size: int  # the stack size
     unit: int = 1  # bytes per unit of that size
     context: bool = True  # whether a switch saves the other registers on the task's stack too
+    wrapper: str = ""  # the function that calls the task
 
 
-_ZEPHYR = Creator(3, 2, context=False)
-_THREADX = Creator(2, 5)
+_ZEPHYR = Creator(3, 2, context=False, wrapper="z_thread_entry")
+_THREADX = Creator(2, 5, wrapper="_tx_thread_shell_entry")
 _FREERTOS = Creator(0, 2, 4)
 _CREATORS = {
     "xTaskCreate": _FREERTOS,
@@ -37,7 +38,7 @@ _CREATORS = {
     "k_thread_create": _ZEPHYR,
     "z_impl_k_thread_create": _ZEPHYR,
     "z_setup_new_thread": _ZEPHYR,
-    "k_work_queue_start": Creator("work_queue_main", 2, context=False),
+    "k_work_queue_start": Creator("work_queue_main", 2, context=False, wrapper="z_thread_entry"),
 }
 _ZEPHYR_STATIC = re.compile(r"^_k_thread_data_")  # K_THREAD_DEFINE
 _STACK_SIZE = re.compile(r"^_*(min_)?stack_size_*$", re.I)  # linker script symbols
@@ -47,7 +48,7 @@ _STACK_SIZE = re.compile(r"^_*(min_)?stack_size_*$", re.I)  # linker script symb
 class Task:
     size: int | None  # smallest seen, None when it is not a constant
     source: str
-    context: bool
+    creator: Creator
 
 
 def creates_tasks(name: str) -> bool:
@@ -62,41 +63,50 @@ def find_tasks(sites: list[tuple[str, dict[int, int]]], symbols: list, named: di
     """
     tasks: dict[str, Task] = {}
 
-    def add(names, size: int | None, source: str, context: bool) -> None:
+    def add(names, size: int | None, source: str, creator: Creator) -> None:
         size = size if size and size < _LIMIT else None
         for name in names:
             old = tasks.get(name)
             if old is None or old.size is None or (size and size < old.size):
-                tasks[name] = Task(size or (old.size if old else None), source, context)
+                tasks[name] = Task(size or (old.size if old else None), source, creator)
 
     def attribute(address: int | None) -> int | None:
         return read(address + 20) if address else None
 
+    moved: dict[str, list] = {}  # calls of copies that the optimiser made
     for name, values in sites:
         arguments = [values.get(n if n < 4 else 4 * n) for n in range(10)]
         source = _CLONE.sub("", name)
         creator = _CREATORS[source]
-        if isinstance(creator.entry, str):
-            if source == name:
-                add([creator.entry], arguments[creator.size], source, creator.context)
-            continue
-        entry, size, least = creator.entry, None, 1
         if source != name:
-            # The optimiser made a copy without the arguments that never change, so the rest moved.
             entries = [n for n, value in enumerate(arguments) if value in named]
-            if len(entries) != 1:
-                continue
-            entry, least = entries[0], _SURE
-        if creator.size == _ATTRIBUTES:
-            places = [entry + 2] if source == name else [entry + 1, entry + 2]
-            sizes = [attribute(arguments[n]) for n in places]
+            if len(entries) == 1 and not isinstance(creator.entry, str):
+                moved.setdefault(name, []).append((source, creator, entries[0], arguments))
+        elif isinstance(creator.entry, str):
+            add([creator.entry], arguments[creator.size], source, creator)
         else:
-            sizes = [arguments[n] for n in [entry + creator.size - creator.entry] if n >= 0]
-        size = next((s * creator.unit for s in sizes if s and least <= s * creator.unit < _LIMIT), None)
-        add(named.get(arguments[entry], []), size, source, creator.context)
+            size = attribute(arguments[2]) if creator.size == _ATTRIBUTES else arguments[creator.size]
+            add(named.get(arguments[creator.entry], []), size and size * creator.unit, source, creator)
+
+    for calls in moved.values():
+        # Arguments that never change are gone from a copy, so the others are elsewhere. What is where
+        # the size should be is the size only if it looks like one in every call.
+        found = []
+        for _, creator, entry, arguments in calls:
+            if creator.size == _ATTRIBUTES:
+                sizes = [attribute(arguments[n]) for n in (entry + 1, entry + 2)]
+            else:
+                place = entry + creator.size - creator.entry
+                sizes = [arguments[place]] if place >= 0 else [0]
+            sizes = [size * creator.unit for size in sizes if size is not None]
+            found.append((next((s for s in sizes if _SURE <= s < _LIMIT), None), bool(sizes)))
+        sure = all(size or not known for size, known in found)
+        for (source, creator, entry, arguments), (size, _) in zip(calls, found):
+            add(named[arguments[entry]], size if sure else None, source, creator)
+
     for label, address, _, info, _ in symbols:
         if info & 0xF == 1 and _ZEPHYR_STATIC.match(label):
-            add(named.get(read(address + 12), []), read(address + 8), "K_THREAD_DEFINE", False)
+            add(named.get(read(address + 12), []), read(address + 8), "K_THREAD_DEFINE", _ZEPHYR)
     return tasks
 
 

@@ -56,13 +56,25 @@ def parse_ci(text: str) -> Unit:
     return unit
 
 
-def parse_su(text: str) -> dict[str, tuple[int, str]]:
-    """Map 'file:line:col' to (bytes, qualifier)."""
-    usage = {}
-    for line in text.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 3 or not fields[1].isdigit():
-            continue
-        if match := re.match(r"(.*?:\d+:\d+):", fields[0]):
-            usage[match[1]] = (int(fields[1]), fields[2])
-    return usage
+def _suffixes(name: str) -> list[str]:
+    """What GCC added to the name of a copy or part of a function: f.part.0 -> [part]."""
+    return re.findall(r"\.([a-z]+)", name)
+
+
+class StackUsage:
+    """The contents of a .su file. Copies of a function share its location."""
+
+    def __init__(self, text: str) -> None:
+        self._at: dict[str, list[tuple[str, int, str]]] = {}
+        for line in text.splitlines():
+            fields = line.split("\t")
+            if len(fields) == 3 and fields[1].isdigit() and (match := re.match(r"(.*?:\d+:\d+):(.*)", fields[0])):
+                self._at.setdefault(match[1], []).append((match[2], int(fields[1]), fields[2]))
+
+    def find(self, node: Node) -> tuple[int | None, str]:
+        """(bytes, qualifier) of a function: the largest, when the file does not tell candidates apart."""
+        found = self._at.get(node.location, [])
+        found = [f for f in found if _suffixes(f[0]) == _suffixes(node.label)] or found
+        found = [f for f in found if node.label.endswith(f[0])] or found
+        _, size, qualifier = max(found, key=lambda f: (f[2] == "dynamic", f[1]), default=("", None, ""))
+        return size, qualifier

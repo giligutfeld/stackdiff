@@ -1,6 +1,7 @@
 # Bitcraze Crazyflie 2.x (FreeRTOS, 561 source files), written from commit 39086657.
 # Each budget is the size of the static stack that the firmware gives the task.
-# overhead: FreeRTOS saves up to 208 bytes on a preempted task's own stack, FPU state included.
+# overhead: FreeRTOS saves up to 208 bytes on a preempted task's own stack, FPU state included, and
+# never uses up to 8 at its start.
 # Build: make cf2_defconfig && make EXTRA_CFLAGS="-fstack-usage -fcallgraph-info=su"
 libraries = ["cf2.elf"]
 
@@ -85,114 +86,114 @@ calls = []
 [[entry]]
 name = "apiserviceLocalTask"
 budget = 1800
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "bcCamUartTask"
 budget = 2400
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "crtpApiserviceTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "crtpCommanderHighLevelTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "crtpRxTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "crtpSrvTask"
 budget = 600
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "crtpTxTask"
 budget = 600
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "kalmanTask"
 budget = 1800
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "logTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "memTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "paramTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "passthroughTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "platformSrvTask"
 budget = 600
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "pmTask"
 budget = 600
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "rateSupervisorTask"
 budget = 600
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "sensors_bmi088_bmp3xx.c:sensorsTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "sensors_mpu9250_lps25h.c:sensorsTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "stabilizerTask"
 budget = 1800
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "supervisorTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "syslink2ApiserviceTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "syslinkTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "systemTask"
 budget = 1200
-overhead = 208
+overhead = 216
 
 [[entry]]
 name = "workerTask"
 budget = 1200
-overhead = 208
+overhead = 216

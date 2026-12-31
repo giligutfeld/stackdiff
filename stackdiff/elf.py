@@ -35,6 +35,7 @@ class Code:
     repeats: bool = False  # SP moves down inside a loop
     stack_switch: bool = False
     stack_limit: bool = False  # sets PSPLIM, as RTOS ports for ARMv8-M do
+    saves_fpu: bool = False  # stores or loads s16-s31, as a context switch does
     indirect: bool = False
     register_call: bool = False  # ... by a call, not only by jumps
     own_labels: bool = False  # addresses inside the function are taken, as for a computed goto
@@ -471,6 +472,7 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, consta
                     grow(h2 & 0xFF)
                 elif h1 & 0xFFA0 == 0xED20:  # vpush
                     grow(4 * (h2 & 0xFE))
+            code.saves_fpu |= h1 & 0xFE00 == 0xEC00 and h2 == 0x8A10
             immediate = h1 & 0xF800 == 0xF000 and not h2 & 0x8000
             if (immediate or h1 & 0xFE00 == 0xEA00) and h2 >> 8 & 0xF == 13:
                 operation = h1 & 0xFBE0

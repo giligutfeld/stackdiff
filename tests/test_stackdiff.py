@@ -347,6 +347,15 @@ class ObjectTests(Case):
         build = load_build(head)
         self.assertEqual((sorted(f.name for f in build.functions.values()), build.warnings), (["a", "b", "s"], []))
 
+    def test_programs_cmake_compiles_to_probe_the_compiler_are_ignored(self):
+        head = self.compile("h", a="int main(void) { return 0; }")
+        probe = head / "CMakeFiles/3.28.3/CompilerIdC"
+        probe.mkdir(parents=True)
+        for file in "a.o", "a.ci", "a.su":
+            shutil.copy(head / file, probe / file)
+        build = load_build(head)
+        self.assertEqual((len(build.find("main")), build.warnings), (1, []))
+
     def test_init_points_out_failure_handlers(self):
         head = self.compile("h", a="__attribute__((noinline)) void die(void) { volatile char t[16]; for (;;) t[0] = 1; }"
                             "void a(void) { die(); } void b(void) { die(); } void c(void) { die(); }")
@@ -432,6 +441,19 @@ class ObjectTests(Case):
                         head = self.compile(f"{cpu}{level}{number}", cpu, level, extra, a=source)
                         found = {u for f in load_build(head).functions.values() for u in f.unknowns}
                         self.assertEqual({u for u in found if u.kind != "external"}, set())
+
+    def test_frames_come_from_su_files_when_ci_files_have_none(self):
+        """As with Zephyr's CONFIG_CALLGRAPH_INFO. A part split off a function shares its location."""
+        head = self.build("h", a="""graph: { title: "a.c"
+            node: { title: "main" label: "main\\na.c:1:5" }
+            node: { title: "f" label: "f\\na.c:2:6" }
+            node: { title: "a.c:f.part.0" label: "f.part.0\\na.c:2:6" }
+            edge: { sourcename: "main" targetname: "f" label: "a.c:1:20" }
+            edge: { sourcename: "f" targetname: "a.c:f.part.0" label: "a.c:3:9" }
+            }""")
+        (head / "a.su").write_text("a.c:2:6:f.part\t64\tstatic\na.c:2:6:f\t8\tstatic\na.c:1:5:main\t16\tstatic\n")
+        depth = self.entry(head).head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (88, set()))
 
     def test_stale_ci_does_not_hide_a_vanished_entry(self):
         base = self.compile("b", a="int main(void) { return 0; }")
@@ -647,7 +669,7 @@ class ObjectTests(Case):
                 text, summary = starter(str(head), [])
                 entries = {e.name: (e.budget, e.overhead) for e in parse_config(text).entries}
                 tasks = {name: entries[name] for name in ("small", "large", "unknown", "zephyr", "once")}
-                self.assertEqual(tasks, {"small": (512, 72), "large": (400, 72), "unknown": (None, 72), "zephyr": (640, 36),
+                self.assertEqual(tasks, {"small": (512, 80), "large": (400, 80), "unknown": (None, 80), "zephyr": (640, 36),
                                          "once": (None, 0) if flags == ["-flto"] else (768, 36)})
                 self.assertIn("# budget = 1024", text)
                 self.assertRegex(summary, r"(?s)worst first:\n  large +\d+ +of +400 +\d+%  over\n.*program: my_assert$")
