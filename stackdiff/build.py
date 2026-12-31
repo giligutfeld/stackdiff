@@ -206,7 +206,8 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                 object_files[str(PurePosixPath(relative).with_suffix(""))] = path
     if not ci_files:
         raise StackDiffError(
-            f"no .ci files in {root}; compile with -fstack-usage -fcallgraph-info=su (GCC 10+)"
+            f"no .ci files in {root}; compile with -fstack-usage -fcallgraph-info=su (GCC 10+), and with LTO "
+            "link with them too (GCC 10 also needs -save-temps there)"
         )
 
     functions: dict[str, Function] = {}

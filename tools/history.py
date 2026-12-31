@@ -13,13 +13,21 @@ import os
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from stackdiff import StackDiffError  # noqa: E402
+from stackdiff.build import load_build  # noqa: E402
 from stackdiff.config import load_config  # noqa: E402
 from stackdiff.diff import compare  # noqa: E402
 from stackdiff.render import as_json, markdown  # noqa: E402
+
+
+def present(config, *builds):
+    """The entry points that exist in at least one of the builds: a long history adds and removes some."""
+    loaded = [load_build(b) for b in builds]
+    return replace(config, entries=[e for e in config.entries if any(b.find(e.name) for b in loaded)])
 
 
 def git(repo, *args) -> str:
@@ -57,7 +65,7 @@ def main() -> int:
                     continue
                 if previous:
                     try:
-                        report = compare(previous, current, config)
+                        report = compare(previous, current, present(config, previous, current))
                     except StackDiffError as error:
                         totals["analysis failed"] += 1
                         print(f"{commit[:9]} {date} {error}")

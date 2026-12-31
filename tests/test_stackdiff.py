@@ -292,6 +292,21 @@ class InputTests(Case):
         depth = compare(None, head, parse_config(text)).entries[0].head
         self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 16 + 24 + 32, set()))
 
+    def test_markdown_states_a_shared_cause_once(self):
+        names = ["a", "b", "c", "own", *(f"same{i}" for i in range(4))]
+        config = "".join(f'[[entry]]\nname = "{n}"\n' for n in names)
+        calls = "a>deep b>deep c>deep own>other"
+        base = self.build("b", a=ci({**dict.fromkeys(names, 8), "deep": 16, "other": 16}, calls))
+        head = self.build("h", a=ci({**dict.fromkeys(names, 8), "deep": 48, "other": 24}, calls))
+        text = markdown(compare(base, head, parse_config(config)))
+        self.assertEqual(text.count("`deep` 16 → 48 bytes"), 1)
+        self.assertIn("### `a`, `b`, `c`\n", text)
+        self.assertIn("### `own`\n", text)
+        visible = text.split("<details>")[0]
+        self.assertIn("| `own` | 24 + ? | 32 + ? | +8 |", visible)
+        self.assertNotIn("same0", visible)
+        self.assertIn("4 unchanged entry points", text)
+
     def test_markdown_survives_hostile_names_and_huge_reports(self):
         names = {f"f{i}|`<b>": 10 for i in range(3000)}
         chain = " ".join(f"{a}=>{b}" for a, b in zip(["main", *names], names))

@@ -5,6 +5,7 @@ from .diff import EntryDiff, Report
 
 MARKER = "<!-- stackdiff -->"
 _LIMIT = 60_000  # GitHub rejects comments above 65536 characters
+_FEW = 3  # unchanged entry points shown without a click
 _STATUS = {
     "missing": "❌ entry point missing",
     "over-budget": "❌ over budget",
@@ -40,7 +41,7 @@ def _bytes(depth: Depth | None) -> str:
 def _finding(finding: Finding) -> str:
     unknown = finding.unknown
     text = f"**{_KINDS[unknown.kind]}**: {_code(unknown.function)}"
-    if unknown.detail:
+    if unknown.kind != "external" and unknown.detail not in ("", unknown.function):
         text += f" ({_code(unknown.detail)})"
     if len(finding.path) > 1:
         path = [_code(p) for p in finding.path[:-1]]
@@ -61,9 +62,8 @@ def _chain(depth: Depth, before: dict[str, int] | None) -> list[str]:
     return lines
 
 
-def _section(item: EntryDiff) -> list[str]:
-    lines = [f"### {_code(item.entry.name)}", ""]
-    lines += [f"- ❌ {problem}" for problem in item.problems]
+def _facts(item: EntryDiff) -> list[str]:
+    lines = [f"- ❌ {problem}" for problem in item.problems]
     for cause in item.causes:
         if cause.replaces:
             what = f"({cause.after} bytes) took the place of {_code(cause.replaces)}, same size"
@@ -83,20 +83,50 @@ def _section(item: EntryDiff) -> list[str]:
     if item.moved_unknowns:
         names = ", ".join(_code(f.unknown.function) for f in item.moved_unknowns[:5])
         lines.append(f"- {len(item.moved_unknowns)} existing unknown(s) now reported in {names}")
-    if item.head:
-        before = None
-        if item.base:
-            before = {}
-            for step in item.base.chain:
-                before[step.key] = before.get(step.key, 0) + step.bytes
-        lines += ["", "<details><summary>Deepest known call chain</summary>", ""]
-        lines += [*_chain(item.head, before), "", "</details>"]
+    return lines
+
+
+def _same_reason(item: EntryDiff) -> tuple:
+    """Entry points with equal keys changed for the same reason, whichever way they reach it."""
+    return (item.status, tuple(item.problems),
+            tuple((c.label, c.before, c.after, c.replaces) for c in item.causes),
+            tuple((f.unknown.kind, f.unknown.function) for f in item.new_unknowns),
+            len(item.resolved_unknowns), tuple(f.unknown.function for f in item.moved_unknowns))
+
+
+def _section(items: list[EntryDiff]) -> list[str]:
+    names = ", ".join(_code(i.entry.name) for i in items[:4])
+    more = f" and {len(items) - 4} more" if len(items) > 4 else ""
+    lines = [f"### {names}{more}", "", *_facts(items[0])]
+    chains = [item for item in items if item.head]
+    if chains:
+        lines += ["", f"<details><summary>Deepest known call chain{'s' if len(chains) > 1 else ''}</summary>", ""]
+        for item in chains:
+            before = None
+            if item.base:
+                before = {}
+                for step in item.base.chain:
+                    before[step.key] = before.get(step.key, 0) + step.bytes
+            lines += [*_chain(item.head, before), ""]
+        lines.append("</details>")
     return [*lines, ""]
 
 
+def _row(item: EntryDiff, single: bool) -> str:
+    budget = "—" if item.entry.budget is None else str(item.entry.budget)
+    if single:
+        status = "❌ over budget" if item.over_budget else ""
+        return f"| {_code(item.entry.name)} | {_bytes(item.head)} | {budget} | {status} |"
+    delta = "—" if item.delta is None else f"{item.delta:+d}" if item.delta else "0"
+    return (f"| {_code(item.entry.name)} | {_bytes(item.base)} | {_bytes(item.head)} "
+            f"| {delta} | {budget} | {_STATUS[item.status]} |")
+
+
 def markdown(report: Report) -> str:
-    interesting = [e for e in report.entries
-                   if e.status != "unchanged" or e.problems or (report.single)]
+    quiet, interesting = [], []
+    for item in report.entries:
+        unchanged = item.status == "unchanged" and not item.problems and not report.single
+        (quiet if unchanged else interesting).append(item)
     grew = sum(1 for e in report.entries if (e.delta or 0) > 0)
     if report.single:
         title = "Stack usage"
@@ -109,28 +139,25 @@ def markdown(report: Report) -> str:
     else:
         title = "✅ Stack usage did not grow"
     lines = [MARKER, f"## {title}", ""]
+    header = ["| Entry point | Base | Head | Change | Budget | |", "|---|--:|--:|--:|--:|---|"]
     if report.single:
-        lines += ["| Entry point | Stack | Budget | |", "|---|--:|--:|---|"]
-    else:
-        lines += ["| Entry point | Base | Head | Change | Budget | |", "|---|--:|--:|--:|--:|---|"]
-    for item in report.entries:
-        budget = "—" if item.entry.budget is None else str(item.entry.budget)
-        status = _STATUS[item.status]
-        if report.single:
-            status = "❌ over budget" if item.over_budget else ""
-            lines.append(f"| {_code(item.entry.name)} | {_bytes(item.head)} | {budget} | {status} |")
-        else:
-            delta = "—" if item.delta is None else f"{item.delta:+d}" if item.delta else "0"
-            lines.append(f"| {_code(item.entry.name)} | {_bytes(item.base)} | {_bytes(item.head)} "
-                         f"| {delta} | {budget} | {status} |")
-    lines.append("")
+        header = ["| Entry point | Stack | Budget | |", "|---|--:|--:|---|"]
+    shown, hidden = (interesting, quiet) if len(quiet) > _FEW else (report.entries, [])
+    if shown:
+        lines += [*header, *(_row(e, report.single) for e in shown), ""]
+    if hidden:
+        lines += [f"<details><summary>{len(hidden)} unchanged entry points</summary>", "",
+                  *header, *(_row(e, False) for e in hidden), "", "</details>", ""]
     if any(d and d.unknowns for e in report.entries for d in (e.base, e.head)):
         lines += ["`+ ?` means the total also includes code whose stack use is unknown, "
                   "so staying within budget is not proven.", ""]
     if report.measured:
         lines += [f"{report.measured} library function(s) in these totals were measured from machine code.", ""]
-    for item in interesting:
-        lines += _section(item)
+    reasons: dict[tuple, list[EntryDiff]] = {}
+    for number, item in enumerate(interesting):
+        reasons.setdefault((number,) if report.single else _same_reason(item), []).append(item)
+    for items in reasons.values():
+        lines += _section(items)
     if report.uncovered:
         lines += [f"<details><summary>{len(report.uncovered)} grown frame(s) outside every entry point"
                   "</summary>", ""]

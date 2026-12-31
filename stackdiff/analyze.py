@@ -82,7 +82,7 @@ def apply_assumptions(build: Build, config: Config, older: bool = False) -> tupl
                     function.edges += [Edge(t.id, False, "config") for t in targets]
             if fact.recursion is not None:
                 limits[function.id] = fact.recursion
-    warnings += [f"assume '{name}': callee '{callee}' is not in this build" for callee, name in missing.items()]
+    warnings += [f"assume '{name}': callee '{callee}' is not in this build; it may be misspelled, or inlined" for callee, name in missing.items()]
     return limits, warnings
 
 

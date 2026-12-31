@@ -168,7 +168,7 @@ def compile_program(folder: Path, files: dict[str, str], flags: list[str], link:
     if link or lto:
         subprocess.run(["arm-none-eabi-gcc", *flags, "-mthumb", "-nostartfiles", "-T", "link.ld",
                         *[f"{Path(n).stem}.o" for n in [*files, "runtime.c"]], "-lgcc", "-o", "p.elf",
-                        *(["-fstack-usage", "-fcallgraph-info=su"] if lto else [])],
+                        *(["-fstack-usage", "-fcallgraph-info=su", "-save-temps"] if lto else [])],
                        cwd=folder, check=True)
     (folder / "runtime.ci").unlink()
     (folder / "runtime.o").unlink()

@@ -1,3 +1,6 @@
 # The two ways to search a dictionary.
 [assume."lz4hc.c:*"]
 calls = ["LZ4MID_search*"]
+# It clears the state that makes LZ4_setCompressionLevel call it again.
+[assume."LZ4_resetStreamHC_fast"]
+recursion = 1

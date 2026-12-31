@@ -22,7 +22,7 @@ static void stop(const char *text) {
 }
 
 __attribute__((naked, noinline)) static void on_stack(void (*fn)(void), void *top, void *low) {
-  __asm volatile("push {r4, lr}\n msr psplim, r2\n msr psp, r1\n mrs r4, control\n orr r3, r4, #2\n"
+  __asm volatile(".syntax unified\n push {r4, lr}\n msr psplim, r2\n msr psp, r1\n mrs r4, control\n movs r3, #2\n orrs r3, r4\n"
                  " msr control, r3\n isb\n blx r0\n msr control, r4\n isb\n movs r0, #0\n"
                  " msr psplim, r0\n pop {r4, pc}");
 }

@@ -106,8 +106,11 @@ def measure(name: str, sources: Path, flags: list[str]) -> list[dict]:
                                                             capture_output=True, text=True), jobs):
                 if done.returncode:
                     raise SystemExit(f"{name}: {done.stderr[:1500]}")
-            subprocess.run([*base, "-nostartfiles", "-T", "link.ld", "-Wl,--gc-sections,--no-warn-rwx-segments",
-                            *(str(out) for _, out in jobs), "-o", "p.elf", "-lm"], cwd=folder, check=True)
+            linked = subprocess.run([*base, "-nostartfiles", "-T", "link.ld", "-Wl,--gc-sections",
+                                     *(str(out) for _, out in jobs), "-o", "p.elf", "-lm"],
+                                    cwd=folder, capture_output=True, text=True)
+            if linked.returncode:
+                raise SystemExit(f"{name}: {linked.stderr[:1500]}")
             facts = HERE / "real" / f"{name}.toml"
             config = parse_config(facts.read_text() if facts.exists() else "")
             config.libraries = ["p.elf"]
