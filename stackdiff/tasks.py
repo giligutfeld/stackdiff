@@ -155,9 +155,10 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
         if creator.size == _ATTRIBUTES:
             columns = [[attribute(args[entry + n], members[entry + n]) for _, _, entry, args, members in calls]
                        for n in (1, 2) if image.reads(target, calls[0][2] + n, _SIZE)]
-        elif creator.unit > 1:  # the copy itself shows which one is a number of words
+        elif creator.unit > 1:  # the copy itself shows which one is a number of words, or the stacks that come with it
             columns = [[args[n] and args[n] * creator.unit for *_, args, _ in calls]
-                       for n in range(ARGUMENTS) if image.allocates(target, n)]
+                       for n in range(ARGUMENTS) if image.allocates(target, n) or all(
+                           args[n] is None or args[n] * creator.unit in {room(value) for value in args if value} for *_, args, _ in calls)]
         else:
             columns = [[size and (0 if room(size) else size)
                         for size in (args[max(entry + creator.size - creator.entry, 0)] for _, _, entry, args, _ in calls)]]
