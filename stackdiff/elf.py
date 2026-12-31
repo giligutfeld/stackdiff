@@ -31,6 +31,8 @@ class Code:
     repeats: bool = False  # SP moves down inside a loop
     stack_switch: bool = False
     indirect: bool = False
+    register_call: bool = False  # ... by a call, not only by jumps
+    own_labels: bool = False  # addresses inside the function are taken, as for a computed goto
     stray_jump: bool = False  # branches into the middle of other code
     open_end: bool = False  # execution can run past the end
     ends_in_call: bool = False  # ... if this last call returns
@@ -359,6 +361,7 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
                 table_jump = h1 & 0xFF00 != 0x4700 and register in known.table
                 # Without pop {pc} to skip the spilled arguments, Cortex-M0 returns through a register.
                 returns = h1 & 0xFF87 == 0x4700 and code.spilled and register in known.popped
+                code.register_call |= h1 & 0xFF87 == 0x4780
                 code.indirect |= h1 & 0xFF87 == 0x4780 or (register != 14 and not table_jump and not returns)
         else:
             base, single = h1 & 0xF, h1 & 0xFE80 == 0xF800
@@ -465,6 +468,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
 
     relocations: dict[int, dict[int, tuple[int, int]]] = {}
     used: dict[int, set[int]] = {}
+    inside: list[tuple[int, int]] = []  # addresses taken relative to a section
     for section in sections:
         if section[1] == 9:
             target = relocations.setdefault(section[7], {})
@@ -475,12 +479,19 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                 elif info & 0xFF in _ADDRESS and section[7] < count and sections[section[7]][2] & 2:
                     # The symbol table may come after this section, so remember the number.
                     used.setdefault(info >> 8, set()).add(section[7])
+                    if info & 0xFF == 2 and not result.linked:
+                        inside.append((info >> 8, struct.unpack_from("<I", data, sections[section[7]][4] + where)[0]))
 
     for number, places in used.items():
         if number < len(symbols):
             result.taken.add(symbols[number][0])
             if any(re.search("vector|isr", text(names_index, sections[p][0]), re.I) for p in places):
                 result.vectors.add(symbols[number][0])
+
+    labels: dict[int, set[int]] = {}
+    for number, addend in inside:
+        if number < len(symbols) and symbols[number][3] & 0xF == 3:
+            labels.setdefault(symbols[number][4], set()).add(symbols[number][1] + addend)
 
     if split_names and result.linked:
         shared = Counter(entry[2] for entries in by_section.values() for entry in entries)
@@ -544,6 +555,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                     names = [_VENEER.sub(r"\1", n) for n in names]
                 (code.calls if is_call else code.jumps).update(names)
 
+            code.own_labels = any(address < at & ~1 < end for at in labels.get(index, ()))
             code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch)
             if code.open_end and (after := next((a for a in range(end, end + 4) if a in groups), None)):
                 code.falls_into = groups[after][0][2]
@@ -563,6 +575,8 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
             parent.pushed += cold.pushed
             parent.realign += cold.realign
             parent.indirect |= cold.indirect
+            parent.register_call |= cold.register_call
+            parent.own_labels |= cold.own_labels
             parent.repeats |= cold.repeats
             parent.register_adjust |= cold.register_adjust
             parent.stack_switch |= cold.stack_switch

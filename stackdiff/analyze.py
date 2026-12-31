@@ -2,9 +2,8 @@
 
 from dataclasses import dataclass, field, replace
 
-from . import StackDiffError
 from .build import Build, Edge, Function, Unknown
-from .config import Config
+from .config import MEASURED, Config
 from .newlib import AT_MOST_ONCE
 
 _SEARCH_LIMIT = 20_000
@@ -36,37 +35,54 @@ class Depth:
     unknowns: list[Finding] = field(default_factory=list)
 
 
-def apply_assumptions(build: Build, config: Config) -> tuple[dict[str, int], list[str]]:
-    """Fold user-supplied facts into the graph; returns recursion limits by id."""
-    limits, warnings = {}, []
+def apply_assumptions(build: Build, config: Config, older: bool = False) -> tuple[dict[str, int], list[str]]:
+    """Fold user-supplied facts into the graph; returns recursion limits by id.
+
+    older: callees that are missing were added since, so they cannot be called yet.
+    """
+    limits, warnings, missing = {}, [], {}
     for name in {*config.assume, *(c for fact in config.assume.values() for c in fact.calls or ())}:
         if build.linker and not build.find(name):
             build.linker.add(name)
+    named, patterns = [], []
     for name, fact in config.assume.items():
         functions = build.find(name)
         if not functions and (external := build.functions.get(f"external::{name}")):
             functions = [external]
+        (patterns if not functions and "*" in name else named).append((name, fact, functions))
+    settled = {f.id for _, _, functions in named for f in functions}
+    for name, fact, functions in named + patterns:
+        pattern = not functions and "*" in name
+        if pattern:  # a name of its own beats a pattern
+            functions = [f for f in build.match(name) if f.id not in settled]
         if not functions:
             warnings.append(f"assume '{name}' matches no function")
         for function in functions:
             if fact.stack is not None:
                 function.total = fact.stack
                 function.edges, function.unknowns = [], set()
-            if fact.frame is not None:
+            if fact.frame == MEASURED:
+                # Nothing was measured if SP comes from a register or execution runs past the end.
+                function.unknowns = {u for u in function.unknowns if not (
+                    u.kind == "assembly" and u.detail.startswith(("code moves", "accesses")))}
+            elif fact.frame is not None:
                 function.frame = fact.frame
                 # Without a body, what the function calls stays unknown.
                 bodiless = function.id.startswith("external::") and not function.library
                 known = {"dynamic", "assembly"} | (set() if bodiless else {"external"})
                 function.unknowns = {u for u in function.unknowns if u.kind not in known}
-            if fact.calls is not None:
+            # A pattern's answer about pointers is for the functions that call through one.
+            if fact.calls is not None and (not pattern or any(u.kind == "indirect" for u in function.unknowns)):
                 function.unknowns = {u for u in function.unknowns if u.kind != "indirect"}
                 for callee in fact.calls:
-                    targets = build.find(callee)
-                    if not targets:
-                        raise StackDiffError(f"assume '{name}': callee '{callee}' not found")
+                    targets = build.find(callee) or (build.match(callee) if "*" in callee else [])
+                    if not targets and not older:
+                        function.unknowns.add(Unknown("indirect", function.label, f"'{callee}' from the config is not in this build"))
+                        missing[callee] = name
                     function.edges += [Edge(t.id, False, "config") for t in targets]
             if fact.recursion is not None:
                 limits[function.id] = fact.recursion
+    warnings += [f"assume '{name}': callee '{callee}' is not in this build" for callee, name in missing.items()]
     return limits, warnings
 
 
@@ -109,9 +125,9 @@ def _components(functions: dict[str, Function]) -> list[list[str]]:
 
 
 class Analysis:
-    def __init__(self, build: Build, config: Config):
+    def __init__(self, build: Build, config: Config, older: bool = False):
         self.build = build
-        self.limits, self.warnings = apply_assumptions(build, config)
+        self.limits, self.warnings = apply_assumptions(build, config, older)
         self.best: dict[str, tuple[int, list[tuple[str, int, bool]]]] = {}
         self.cycles: dict[str, str] = {}
         for group in _components(build.functions):

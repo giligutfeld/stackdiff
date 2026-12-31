@@ -1,0 +1,6 @@
+# A failed assertion ends the program; its message is not counted.
+[assume.__assert_func]
+stack = 0
+# One level per factor: 128 = 4*4*4*2, 105 = 3*5*7.
+[assume.kf_work]
+recursion = 4

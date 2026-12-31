@@ -16,6 +16,7 @@ from stackdiff.ci import parse_ci  # noqa: E402
 from stackdiff.cli import main  # noqa: E402
 from stackdiff.config import parse_config  # noqa: E402
 from stackdiff.diff import compare  # noqa: E402
+from stackdiff.init import starter  # noqa: E402
 from stackdiff.render import as_json, markdown  # noqa: E402
 
 MAIN = '[[entry]]\nname = "main"\n'
@@ -128,6 +129,31 @@ class UnknownTests(Case):
     def test_frame_of_a_missing_function_does_not_cover_its_callees(self):
         depth = self.entry(self.build("h", a=ci({"main": 8}, "main>f")), config=MAIN + "[assume.f]\nframe = 8\n").head
         self.assertEqual((depth.bytes, self.kinds(depth)), (16, {"external"}))
+
+    def test_pattern_covers_every_match_but_a_name_wins(self):
+        head = self.build("h", a=ci({"main": 8, "spi_a": 16, "spi_b": 16, "spi_c": 60, "cb_x": 40, "cb_y": 80},
+                                    "main>spi_a main>spi_b main>spi_c spi_a>* spi_b>*"))
+        config = '[[entry]]\nname = "%s"\n[assume."spi_*"]\ncalls = ["cb_*"]\n[assume.spi_b]\ncalls = ["cb_x"]\n'
+        for name, expected in ("spi_a", 96), ("spi_b", 56), ("spi_c", 60):
+            with self.subTest(name):
+                depth = self.entry(head, config=config % name).head
+                self.assertEqual((depth.bytes, self.kinds(depth)), (expected, set()))
+
+    def test_failed_assertion_on_the_deepest_chain_warns_until_left_out(self):
+        head = self.build("h", a=ci({"main": 8, "work": 40, "__assert_func": 200}, "main>work main>__assert_func"))
+        self.assertTrue(any("assertion" in w for w in compare(None, head, parse_config(MAIN)).warnings))
+        report = compare(None, head, parse_config(MAIN + "[assume.__assert_func]\nstack = 0\n"))
+        self.assertEqual(report.entries[0].head.bytes, 48)
+        self.assertFalse(any("assertion" in w for w in report.warnings))
+
+    def test_callee_added_by_the_change_is_only_missing_from_head(self):
+        base = self.build("b", a=ci({"main": 8, "old": 40}, "main>*"))
+        head = self.build("h", a=ci({"main": 8, "old": 40, "new": 90}, "main>*"))
+        config = MAIN + '[assume.main]\ncalls = ["old", "new"]\n'
+        entry = self.entry(head, base, config)
+        self.assertEqual((entry.base.bytes, entry.head.bytes, self.kinds(entry.base), self.kinds(entry.head)), (48, 98, set(), set()))
+        entry = self.entry(base, head, config)
+        self.assertEqual((entry.head.bytes, self.kinds(entry.head)), (48, {"indirect"}))
 
     def test_stale_assumption_warns(self):
         head = self.build("h", a=ci({"main": 8}, ""))
@@ -261,8 +287,7 @@ class InputTests(Case):
         with self.assertRaises(StackDiffError):
             parse_config(text)
         text = text.replace("recursion = ?", "recursion = 1")
-        with self.assertRaisesRegex(StackDiffError, "not found"):
-            compare(None, head, parse_config(text))
+        self.assertEqual(self.kinds(compare(None, head, parse_config(text)).entries[0].head), {"indirect"})
         text = text.replace('["?"]', '["b.c:job"]')
         depth = compare(None, head, parse_config(text)).entries[0].head
         self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 16 + 24 + 32, set()))
@@ -450,6 +475,35 @@ class ObjectTests(Case):
         report = compare(None, head, parse_config(config))
         self.assertEqual([e.head.bytes for e in report.entries], [8 + 8 + 32, 8 + 8 + 160])
         self.assertEqual(report.measured, 4)
+
+    def test_init_asks_once_about_a_pointer_inlined_into_several_functions(self):
+        head = self.compile("h", level="-O2", a="""struct ops { int (*go)(int); }; extern const struct ops *o;
+            static inline int go(int x) { return o->go(x) + 1; } int one(int x) { return go(x); } int two(int x) { return go(x + 1); }
+            __attribute__((used)) static int target(int x) { volatile char b[40]; b[0] = x; return b[0]; }""")
+        text = starter(str(head), [])[0]
+        self.assertIn("# 2 affected: indirect at a.c:2, inlined into 2 functions", text)
+        for line in '[assume."a.c:*"]', 'calls = ["?"]':
+            text = text.replace("# " + line, line)
+        for answer, expected in ("?", {"indirect"}), ("target", set()):
+            entries = compare(None, head, parse_config(text.replace('["?"]', f'["{answer}"]'))).entries
+            self.assertEqual({k for e in entries for k in self.kinds(e.head)}, expected)
+
+    def test_computed_goto_is_not_a_call(self):
+        source = """void use(int *); int main(void) { extern const unsigned char *p; extern int (*f)(int); int x = 0;
+            static const void *const t[] = {&&a, &&b, &&c}; goto *t[*p++];
+            a: use(&x); goto *t[*p++]; b: x *= 5; goto *t[*p++]; c: return %s; }"""
+        for cpu in "cortex-m0", "cortex-m4":
+            for name, result, expected in ("plain", "x", set()), ("call", "f(x)", {"indirect"}):
+                with self.subTest(cpu=cpu, name=name):
+                    function = load_build(self.compile(cpu + name, cpu, a=source % result)).find("main")[0]
+                    self.assertEqual({u.kind for u in function.unknowns}, expected)
+
+    def test_measured_frame_answers_for_assembly(self):
+        source = "int f(void) { __asm(\"push {r0-r%d}\\n add sp, #%d\" ::: \"cc\"); return 1; } int main(void) { return f() + 1; }"
+        facts = parse_config(MAIN + '[assume.f]\nframe = "measured"\n')
+        base, head = (self.compile(n, a="__attribute__((noinline)) " + source % (r, 4 * r + 4)) for n, r in (("b", 1), ("h", 5)))
+        entry = compare(base, head, facts).entries[0]
+        self.assertEqual((entry.head.bytes - entry.base.bytes, self.kinds(entry.head)), (16, set()))
 
     def test_init_recognises_the_vector_table(self):
         head = self.compile("h", a="""void tick(void) {} void job(void) {} void unused(void) {} int main(void) { return 0; }

@@ -1,0 +1,8 @@
+# Inline assembly that pushes registers and calls nothing.
+[assume."*vli_*"]
+frame = "measured"
+# The curve's reduction and the test's random numbers, whatever they were inlined into.
+[assume."uECC.c:*"]
+calls = ["vli_mmod_fast_*", "random_bytes"]
+[assume."curve-specific.inc:*"]
+calls = ["vli_mmod_fast_*"]

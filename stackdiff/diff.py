@@ -7,6 +7,7 @@ from . import StackDiffError
 from .analyze import Analysis, Depth, Finding
 from .config import Config, Entry
 from .library import load
+from .newlib import ASSERT
 
 
 @dataclass
@@ -150,7 +151,7 @@ def compare(base_dir, head_dir, config: Config) -> Report:
     if not config.entries:
         raise StackDiffError("the config has no [[entry]]; run 'stackdiff roots BUILD' for candidates")
     head = Analysis(load(head_dir, config), config)
-    base = Analysis(load(base_dir, config), config) if base_dir is not None else None
+    base = Analysis(load(base_dir, config), config, older=True) if base_dir is not None else None
     warnings = [*head.build.warnings, *head.warnings]
     if base:
         warnings += [f"base: {w}" for w in base.build.warnings if w not in warnings]
@@ -185,6 +186,10 @@ def compare(base_dir, head_dir, config: Config) -> Report:
         results.append(result)
     names = [e.name for e in config.entries]
     uncovered = _uncovered(base, head, names) if base else []
+    failing = sum(1 for r in results if r.head and any(s.label == ASSERT for s in r.head.chain))
+    if failing and ASSERT not in config.assume:
+        warnings.append(f"the deepest chain of {failing} entry point(s) prints a failed assertion, which can hide growth "
+                        f"elsewhere; to leave it out: [assume.{ASSERT}] stack = 0")
     keys = head.reached(names)
     measured = sum(1 for f in head.build.functions.values() if f.library and f.key in keys)
     if not config.libraries and any(f.unknown.kind == "external" for r in results if r.head for f in r.head.unknowns):

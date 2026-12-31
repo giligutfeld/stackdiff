@@ -16,10 +16,13 @@ class Entry:
     overhead: int = 0
 
 
+MEASURED = "measured"  # frame = "measured": what the machine code shows is right
+
+
 @dataclass
 class Assumption:
     stack: int | None = None
-    frame: int | None = None
+    frame: int | str | None = None
     calls: list[str] | None = None
     recursion: int | None = None
 
@@ -92,7 +95,7 @@ def parse_config(text: str) -> Config:
             raise StackDiffError(f"{where}: 'stack' already covers everything below the function")
         config.assume[name] = Assumption(
             _size(item, "stack", where),
-            _size(item, "frame", where),
+            MEASURED if item.get("frame") == MEASURED else _size(item, "frame", where),
             _names(item, "calls", where, None),
             _size(item, "recursion", where, None, 1),
         )

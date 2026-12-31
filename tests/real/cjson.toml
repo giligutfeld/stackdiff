@@ -1,0 +1,17 @@
+# The document nests four levels, so each of these runs at most five deep.
+[assume.parse_value]
+recursion = 5
+calls = ["malloc", "free", "realloc"]
+[assume.print_value]
+recursion = 5
+[assume.cJSON_Delete]
+recursion = 5
+calls = ["free"]
+[assume.cJSON_Duplicate_rec]
+recursion = 5
+calls = ["malloc"]
+[assume.cJSON_Compare]
+recursion = 5
+# The allocator hooks.
+[assume."cJSON.c:*"]
+calls = ["malloc", "free", "realloc"]

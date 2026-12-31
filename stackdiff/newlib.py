@@ -31,6 +31,8 @@ _signal = Pointer((), ("signal", "_signal_r"))
 # prints only strings and integers, and those paths have no assertions.
 AT_MOST_ONCE = "__sbprintf", "__sbwprintf", "__assert_func"
 
+ASSERT = "__assert_func"  # what a failed assert() calls
+
 POINTERS = {
     "__sflush_r": Pointer(("__swrite", "__sseek"), _STREAM),
     "__sfvwrite_r": Pointer(("__swrite",), _STREAM),

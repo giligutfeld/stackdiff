@@ -1,0 +1,6 @@
+[assume."deflate*"]
+calls = ["zcalloc", "zcfree", "deflate_stored", "deflate_fast", "deflate_slow"]
+[assume."inf*"]
+calls = ["zcalloc", "zcfree"]
+[assume.updatewindow]
+calls = ["zcalloc"]

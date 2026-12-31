@@ -1,0 +1,12 @@
+# Both expressions are at most three operators deep; every operator may call back into the parser.
+[assume.binary]
+recursion = 3
+[assume.power]
+recursion = 1
+[assume.optimize]
+recursion = 4
+[assume."te_free*"]
+recursion = 4
+[assume.te_eval]
+recursion = 4
+calls = ["fabs", "acos", "asin", "atan", "atan2", "ceil", "cos", "cosh", "e", "exp", "fac", "floor", "log", "log10", "ncr", "npr", "pi", "pow", "sin", "sinh", "sqrt", "tan", "tanh", "add", "sub", "mul", "divide", "negate", "comma", "greater", "greater_eq", "lower", "lower_eq", "equal", "not_equal", "logical_and", "logical_or"]

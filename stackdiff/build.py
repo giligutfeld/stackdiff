@@ -135,6 +135,12 @@ class Build:
             raise StackDiffError(f"'{name}' matches several functions, use one of: {options}")
         return found
 
+    def match(self, pattern: str) -> list[Function]:
+        """Look up a name with * in it, such as spi_* or driver.c:*."""
+        return [f for f in self.functions.values() if any(
+            fnmatch.fnmatchcase(name, pattern)
+            for name in (f.name, f.base_name, f.label, f"{f.file}:{f.base_name}", f"{f.scope}:{f.base_name}"))]
+
 
 def _bound(candidates: list[Symbol], binding: str | None) -> list[Function]:
     return [s.function for s in candidates if s.binding == binding]
@@ -274,6 +280,7 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                 if code.pushed > function.frame:
                     detail = f"code moves SP by {code.pushed}, compiler reports {function.frame}"
                     function.unknowns.add(Unknown("assembly", label, detail))
+                    function.frame = code.pushed
                 elif code.register_adjust:
                     function.unknowns.add(Unknown("assembly", label, "SP set from a register"))
             if code:
@@ -376,7 +383,9 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                     connect(function, name, unit_name, False, "object code")
             if code.runs_on and code.falls_into:
                 connect(function, code.falls_into, unit_name, False, "object code")
-            if code.indirect and not compiler_indirect and all(same(n) & seen for n in direct):
+            # GCC lists every call through a pointer, so a jump it does not list is a computed goto.
+            computed_goto = unit is not None and code.own_labels and not code.register_call
+            if code.indirect and not compiler_indirect and not computed_goto and all(same(n) & seen for n in direct):
                 function.unknowns.add(Unknown("indirect", function.label, "object code"))
 
     for name, found in sorted(symbols.items()):

@@ -1,0 +1,3 @@
+# Quicksort may recurse once per element; this order of 128 elements needs far less.
+[assume.arm_quick_sort_core_f32]
+recursion = 64

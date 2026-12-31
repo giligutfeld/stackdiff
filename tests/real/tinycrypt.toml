@@ -1,0 +1,7 @@
+# The curve's functions and the random generators, whatever the calls were inlined into.
+[assume."ecc*.c:*"]
+calls = ["vli_mmod_fast_secp256r1", "default_CSPRNG"]
+[assume.EccPoint_mult]
+calls = ["double_jacobian_default", "vli_mmod_fast_secp256r1"]
+[assume.uECC_verify]
+calls = ["double_jacobian_default", "vli_mmod_fast_secp256r1"]

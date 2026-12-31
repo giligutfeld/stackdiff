@@ -1,0 +1,3 @@
+# A failed assertion ends the program; its message is not counted.
+[assume.__assert_func]
+stack = 0

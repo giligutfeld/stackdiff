@@ -1,0 +1,3 @@
+# The two ways to search a dictionary.
+[assume."lz4hc.c:*"]
+calls = ["LZ4MID_search*"]
