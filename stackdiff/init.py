@@ -12,18 +12,22 @@ from .analyze import Analysis, Finding
 from .build import Function
 from .config import Assumption, Config
 from .library import load
-from .newlib import ASSERT
+from .newlib import ASSERT, LARGE_ANGLES
+from .tasks import Task
 
 _UNKNOWNS = 25
 _SITES = 40  # pointer calls one answer can sensibly cover
+_SHOWN = 12
+_EXCEPTION = 36, 108  # what an interrupt puts on the stack it interrupts, without and with FPU state
+_CONTEXT = 72, 208  # ... and the registers a task switch adds
 _CALLERS = 3  # how many make a function that never returns look like a failure handler
 _FAILURE = re.compile(r"assert|panic|fatal|^abort|error_?handler", re.I)
 _INTERRUPT = re.compile(r"(?:Handler|_IRQ|_isr|_ISR)$|^isr_|^ISR_")
 _GROUPS = (  # title and how many to list
     ("The main stack", 1),
-    ("Tasks: address used in code, never return", 40),
+    ("Tasks", 60),
     ("Interrupt handlers", 15),
-    ("Address used in code: callbacks, and tasks that can return", 15),
+    ("Address used in code: callbacks, and tasks created in ways not recognised here", 15),
     ("Address used only in tables: mostly callbacks", 15),
     ("Used by nothing here: called from assembly, or unused", 10),
 )
@@ -47,7 +51,10 @@ def _linked_images(root: Path) -> list[Path]:
             start = file.read(20)
         if start[:6] == b"\x7fELF\x01\x01" and start[16:20] == b"\x02\x00\x28\x00":
             found.setdefault(hashlib.sha256(path.read_bytes()).digest(), path)
-    return list(found.values())
+    # Zephyr links more than once: zephyr_pre0.elf is not the final image.
+    names = {path.with_suffix("") for path in found.values()}
+    return [p for p in found.values()
+            if not (early := re.match(r"(.+)_pre\d+$", p.stem)) or p.with_name(early[1]) not in names]
 
 
 def _name(analysis: Analysis, function: Function) -> str:
@@ -90,30 +97,70 @@ def _failures(analysis: Analysis) -> list[tuple[int, Function]]:
     return sorted(found, key=lambda c: (-c[0], c[1].label))[:5]
 
 
+def _tasks(build, objects: list) -> dict[str, tuple[Task, int]]:
+    """By function id: how each RTOS task was created, and what switching away from it needs on its stack."""
+    found = {}
+    for obj in objects:
+        limit = 4 * any(code.stack_limit for code in obj.functions.values())
+        by_name: dict[str, list[Task]] = {}
+        for name, task in obj.tasks.items():
+            by_name.setdefault(name.partition("@")[0], []).append(task)
+        for name, tasks in by_name.items():
+            task = min(tasks, key=lambda t: t.size or 0)
+            if len({t.size for t in tasks}) > 1:  # statics that share a name
+                task = Task(None, task.source, task.context)
+            overhead = (_CONTEXT if task.context else _EXCEPTION)[obj.hard_float] + limit * 2 * task.context
+            for symbol in build.symbols.get(name, []):
+                found[symbol.function.id] = task, overhead
+    return found
+
+
+def _usage(rows: list[tuple[str, int, bool, int]]) -> str:
+    """The tasks that come closest to the end of their stack."""
+    rows = sorted(rows, key=lambda r: -r[1] / r[3])
+    width = max(len(name) for name, *_ in rows[:_SHOWN])
+    lines = [f"\n{len(rows)} tasks whose stack size was found, worst first:"]
+    for name, need, unknown, size in rows[:_SHOWN]:
+        state = "  over" if need > size else "  incomplete" if unknown else ""
+        lines.append(f"  {name:{width}}  {need:6d}{' + ?' if unknown else '    '} of {size:6d}  {need * 100 // size:3d}%{state}")
+    if len(rows) > _SHOWN:
+        lines.append(f"  and {len(rows) - _SHOWN} more")
+    return "\n".join(lines)
+
+
 def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     """Return the text of the config and a one-line summary."""
     images = [] if libraries else [p.relative_to(root).as_posix() for p in _linked_images(Path(root))]
     config = Config(libraries=libraries or (images if len(images) == 1 else []))
     build = load(root, config)
-    asserts = f"external::{ASSERT}" in build.functions or any(f.library for f in build.find(ASSERT))
-    if asserts:
-        config.assume[ASSERT] = Assumption(stack=0)
+    asserts = [ASSERT] if f"external::{ASSERT}" in build.functions or any(f.library for f in build.find(ASSERT)) else []
+    config.assume = {name: Assumption(stack=0) for name in asserts}
     analysis = Analysis(build, config)
+    if own := [_name(analysis, f) for _, f in _failures(analysis) if "assert" in f.name.lower()]:
+        asserts += own
+        config.assume = {name: Assumption(stack=0) for name in asserts}
+        analysis = Analysis(build, config)
     linker = analysis.build.linker
     roots = analysis.roots()
     # The table itself can come from assembly or a library; the linked image shows it either way.
-    handlers = {name for sources in (linker.exported.values() if linker else ())
-                for _, obj, _ in sources if obj.linked for name in obj.vectors}
+    linked = {id(obj): obj for sources in (linker.exported.values() if linker else ())
+              for _, obj, _ in sources if obj.linked}.values()
+    handlers = {name for obj in linked for name in obj.vectors}
     build.vectors.update(f.id for f in roots if f.name in handlers and f.binding != "local")
-    if linker and any(obj.linked for sources in linker.exported.values() for _, obj, _ in sources):
+    tasks = _tasks(build, list(linked))
+    main_stack = next((obj.main_stack for obj in linked if obj.main_stack), None)
+    if linked:
         roots = [f for f in roots if f.name in linker.exported or f.name in linker.private] or roots
     roots += [s.function for s in build.symbols.get("main", []) if s.function not in roots and s.binding == "global"]
+    roots += [f for f in build.functions.values() if f.id in tasks and f not in roots]
     if not roots:
         raise StackDiffError("found no function that nothing calls; list the entry points by hand")
 
     def group(function: Function) -> int:
         if function.name == "main":
             return 0
+        if function.id in tasks:
+            return 1
         if function.id in build.vectors or not build.vectors and _INTERRUPT.search(function.name):
             return 2
         if function.id in build.passed:
@@ -138,11 +185,14 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
 
     if asserts:
         lines += ["# A failed assertion ends the program, so the stack it needs to print its message is left out.",
-                  "# Delete this to count it.", f"[assume.{ASSERT}]", "stack = 0", ""]
+                  "# Delete this to count it, for example if the program can continue."]
+        for name in asserts:
+            lines += [f"[assume.{_quoted(name)}]", "stack = 0", ""]
     lines += ["# Functions that nothing calls directly. Keep main, tasks and interrupt handlers, delete the rest,",
               "# and set each budget to the size of the stack it runs on.", ""]
     blocked: dict[tuple[str, str], tuple[Finding, set[int]]] = {}
     complete, previous, listed = 0, None, 0
+    usage: list[tuple[str, int, bool, int]] = []
     for number, function in enumerate(roots):
         findings = analysis.unknowns([function.id])
         complete += not findings
@@ -156,8 +206,20 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
             if listed == sizes[previous]:
                 lines += [f"# {listed - _GROUPS[previous][1]} more that need less are listed by 'stackdiff roots'.", ""]
             continue
-        lines += ["[[entry]]", f"name = {_quoted(_name(analysis, function))}",
-                  f"# budget = ?     # now {analysis.best[function.id][0]}{' + ?' if findings else ''}"]
+        name, need, more = _name(analysis, function), analysis.best[function.id][0], " + ?" if findings else ""
+        lines += ["[[entry]]", f"name = {_quoted(name)}"]
+        if task := tasks.get(function.id):
+            size, overhead = task[0].size, task[1]
+            lines += [f"budget = {size}  # from {task[0].source}; now {need + overhead}{more}" if size else
+                      f"# budget = ?     # {task[0].source} gets a size that is not a constant; now {need + overhead}{more}",
+                      f"overhead = {overhead}  # registers saved on this stack when something preempts the task"
+                      + (", with FPU state" if overhead in (_EXCEPTION[1], _CONTEXT[1], _CONTEXT[1] + 8) else "")]
+            if size:
+                usage.append((name, need + overhead, bool(findings), size))
+        else:
+            lines.append(f"# budget = {main_stack if previous == 0 and main_stack else '?'}     # now {need}{more}")
+        if previous == 0 and main_stack:
+            lines[-1] += "; the linker script sets this size, and interrupts use the same stack"
         if previous == 2:
             lines.append("# overhead = 36  # exception frame if this stack is the one interrupted; 108 with FPU state")
         lines.append("")
@@ -169,6 +231,12 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
         findings = analysis.unknowns([function.id])
         lines += [f"# {count} callers, now {analysis.best[function.id][0]}{' + ?' if findings else ''}",
                   f"# [assume.{_quoted(_name(analysis, function))}]", "# stack = 0", ""]
+
+    for name, angle in LARGE_ANGLES.items():
+        if deep := next((f for f in build.find(name) if f.library), None):
+            lines += [f"# --- sin, cos and tan call {name}, now {analysis.best[deep.id][0]}, only for angles above {angle}",
+                      "# radians. Uncomment if yours are always smaller.", "",
+                      f"# [assume.{name}]", "# stack = 0", ""]
 
     ranked: dict[str, list[tuple[int, str, str, str]]] = {}
     for (kind, name), (place, detail, count) in sorted(_merged(blocked).items(), key=lambda b: (-b[1][2], b[0])):
@@ -191,4 +259,8 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
         lines += [f"# {len(ranked) - _UNKNOWNS} more affect fewer entry points.", ""]
     summary = (f"{len(roots)} entry points, {complete} complete, {len(ranked)} functions with unknowns"
                + (f"; library functions measured from {', '.join(config.libraries)}" if config.libraries else ""))
+    if usage:
+        summary += _usage(usage)
+    if asserts:
+        summary += f"\nNot counted, because a failed assertion ends the program: {', '.join(asserts)}"
     return "\n".join(lines), summary

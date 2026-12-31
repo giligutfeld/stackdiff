@@ -616,6 +616,43 @@ class ObjectTests(Case):
                 self.assertEqual(groups["Interrupt handlers"], ["reset", "tick_isr"])
                 self.assertEqual(groups["Address used in code"], ["hook"])
 
+    def test_init_reads_task_stack_sizes_from_the_image(self):
+        source = """typedef void (*fn)(void *); typedef unsigned u32; volatile u32 n; int memory[3][512];
+            #define N __attribute__((noinline))
+            N void my_assert(const char *text) { volatile char big[900]; big[0] = *text; for (;;) n++; }
+            N void xTaskCreateStatic(fn f, const char *name, u32 depth, void *p, u32 prio, void *stack, void *tcb)
+            { n = (u32)f + *name + depth + (u32)p + prio + (u32)stack + (u32)tcb; }
+            N void z_impl_k_thread_create(void *thread, void *stack, u32 size, fn f) { n = (u32)f + size + (u32)thread + (u32)stack; }
+            void small(void *p) { if (n == 7) my_assert("a"); for (;;) n++; }
+            void large(void *p) { volatile char b[600]; if (n == 9) my_assert("b"); for (;;) b[n] = n; }
+            static void unknown(void *p) { if (n == 8) my_assert("c"); for (;;) n--; }
+            void zephyr(void *p) { for (;;) n += 2; }
+            struct { void *thread, *stack; u32 size; fn entry; } const _k_thread_data_x __attribute__((used)) = { 0, 0, 640, zephyr };
+            void once(void *p) { n = 1; }
+            int main(void) {
+                xTaskCreateStatic(small, "s", 128, 0, 5, memory[0], &memory[2][0]);
+                xTaskCreateStatic(large, "l", 100, 0, 6, memory[1], &memory[2][90]);
+                xTaskCreateStatic(unknown, "u", n, 0, 6, memory[1], &memory[2][90]);
+                z_impl_k_thread_create(memory[1], memory[2], 768, once);
+                for (;;) n++; }"""
+        for flags in [], ["-flto"], ["-O0"]:
+            with self.subTest(flags):
+                head = self.root / "-".join(["b", *flags])
+                head.mkdir()
+                (head / "a.c").write_text(source)
+                gcc = ["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-Os", "-w", "-fstack-usage", "-fcallgraph-info=su", *flags]
+                subprocess.run([*gcc, "-c", "a.c"], cwd=head, check=True)
+                subprocess.run([*gcc, "-nostdlib", "-Wl,-emain", "-Wl,-Ttext=0x8000000", "-Wl,-Tdata=0x20000000",
+                                "-Wl,--defsym=_Min_Stack_Size=0x400", "a.o", "-o", "app.elf"], cwd=head, check=True)
+                text, summary = starter(str(head), [])
+                entries = {e.name: (e.budget, e.overhead) for e in parse_config(text).entries}
+                tasks = {name: entries[name] for name in ("small", "large", "unknown", "zephyr", "once")}
+                self.assertEqual(tasks, {"small": (512, 72), "large": (400, 72), "unknown": (None, 72), "zephyr": (640, 36),
+                                         "once": (None, 0) if flags == ["-flto"] else (768, 36)})
+                self.assertIn("# budget = 1024", text)
+                self.assertRegex(summary, r"(?s)worst first:\n  large +\d+ +of +400 +\d+%  over\n.*program: my_assert$")
+                self.assertRegex(summary, r"small +\d\d +of +512")
+
     def test_registers_saved_for_variadic_and_struct_arguments_are_counted(self):
         """GCC's own figures leave these registers out."""
         source = """#include <stdarg.h>

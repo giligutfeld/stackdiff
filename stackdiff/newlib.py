@@ -33,6 +33,10 @@ AT_MOST_ONCE = "__sbprintf", "__sbwprintf", "__assert_func"
 
 ASSERT = "__assert_func"  # what a failed assert() calls
 
+# Deep functions of the maths library that ordinary arguments never reach: the largest angle, in
+# radians, that sin, cos and tan handle without them (2^7 and 2^19 times pi/2).
+LARGE_ANGLES = {"__kernel_rem_pio2f": 201, "__kernel_rem_pio2": 823_549}
+
 POINTERS = {
     "__sflush_r": Pointer(("__swrite", "__sseek"), _STREAM),
     "__sfvwrite_r": Pointer(("__swrite",), _STREAM),

@@ -12,6 +12,8 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
+from .tasks import Task, creates_tasks, find_tasks, main_stack
+
 _ADDRESS = {2, 3, 26, 43, 44, 47, 48, 96}  # R_ARM_ABS32, REL32, GOT_BREL, (THM_)MOVW/MOVT, GOT_PREL
 _CALL, _JUMPS = 10, {30, 51, 102, 103}  # R_ARM_THM_CALL, R_ARM_THM_JUMP*
 _VECTORS = re.compile(r"^(?!\.text).*(?:vector|isr)", re.I)  # not .text.usart1_isr
@@ -32,6 +34,7 @@ class Code:
     spilled: int = 0  # argument registers stored next to stack arguments on entry
     repeats: bool = False  # SP moves down inside a loop
     stack_switch: bool = False
+    stack_limit: bool = False  # sets PSPLIM, as RTOS ports for ARMv8-M do
     indirect: bool = False
     register_call: bool = False  # ... by a call, not only by jumps
     own_labels: bool = False  # addresses inside the function are taken, as for a computed goto
@@ -64,6 +67,9 @@ class ObjectFile:
     taken: set[str] = field(default_factory=set)  # symbols used by address instead of called
     passed: set[str] = field(default_factory=set)  # those used in code, not only in tables
     vectors: set[str] = field(default_factory=set)  # those used in a section named like a vector table
+    tasks: dict[str, Task] = field(default_factory=dict)  # in a linked image, by function name
+    main_stack: int | None = None  # size from the linker script
+    hard_float: bool = False
     compiler: str = ""
     linked: bool = False
 
@@ -296,8 +302,88 @@ def _repeats(instructions: list, targets: dict[int, int], stops: set[int], point
     return False
 
 
-def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, constants: set[int]) -> bool:
-    """Record what the code does; returns whether it can run past its end."""
+def _at_calls(instructions: list, targets: dict[int, int], stops: set[int], data: bytes, sites) -> dict[int, dict]:
+    """Constants in registers and stack arguments when execution reaches these calls, whatever the path."""
+    after, conditional, optional = {}, 0, set()
+    for number, (pos, h1, h2) in enumerate(instructions):
+        after[pos] = [instructions[number + 1][0]] if pos not in stops and number + 1 < len(instructions) else []
+        after[pos] += [targets[pos]] if pos in targets else []
+        if conditional:
+            conditional -= 1
+            optional.add(pos)
+        elif h2 is None and h1 & 0xFF00 == 0xBF00 and h1 & 0xF:
+            conditional = 4 - ((h1 & 0xF) & -(h1 & 0xF)).bit_length() + 1
+    code = {pos: (h1, h2) for pos, h1, h2 in instructions}
+    order = list(code)
+    reached = {pos for following in after.values() for pos in following}
+    states: dict[int, dict] = {pos: {} for pos in order if pos not in reached or pos == order[0]}
+    queue = list(states)
+    while queue:
+        pos = queue.pop()
+        state = _constants_after(states[pos], data, pos, *code[pos], pos in optional)
+        for following in after[pos]:
+            if following not in code:
+                continue
+            old = states.get(following)
+            new = state if old is None else {k: v for k, v in old.items() if state.get(k) == v}
+            if new != old:
+                states[following] = new
+                queue.append(following)
+    return {pos: states[pos] for pos in sites if pos in states}
+
+
+def _constants_after(before: dict, data: bytes, pos: int, h1: int, h2: int | None, optional: bool) -> dict:
+    """The constants known after one instruction. Keys below 16 are registers, the rest 16 + offset from SP."""
+    new = _constant(before, data, pos, h1, h2)
+    stored: list[tuple[int, int]] = []  # offset from SP, register
+    amount = source = target = None
+    if h2 is None:
+        low, first = h1 & 7, h1 >> 3 & 7
+        if h1 & 0xFF00 == 0x4600:
+            target, source, amount = low | h1 >> 4 & 8, h1 >> 3 & 0xF, 0
+        elif h1 & 0xFC00 == 0x1C00:
+            target, source, amount = low, first, (h1 >> 6 & 7) * (-1 if h1 & 0x200 else 1)
+        elif h1 & 0xF000 == 0x3000:
+            target = source = h1 >> 8 & 7
+            amount = (h1 & 0xFF) * (-1 if h1 & 0x800 else 1)
+        elif h1 & 0xF800 == 0x9000:
+            stored = [((h1 & 0xFF) * 4, h1 >> 8 & 7)]
+        moves_sp = h1 & 0xF600 == 0xB400 or h1 & 0xFF00 == 0xB000
+    else:
+        register = h2 >> 8 & 0xF
+        if h1 & 0xFBF0 in (0xF100, 0xF110, 0xF1A0, 0xF1B0) and not h2 & 0x8000:
+            target, source, amount = register, h1 & 0xF, _expand_imm(_imm12(h1, h2)) * (-1 if h1 & 0xA0 == 0xA0 else 1)
+        elif h1 & 0xFBF0 in (0xF200, 0xF2A0) and not h2 & 0x8000:
+            target, source, amount = register, h1 & 0xF, _imm12(h1, h2) * (-1 if h1 & 0xA0 == 0xA0 else 1)
+        elif h1 & 0xFFEF == 0xEA4F and h2 & 0x70F0 == 0:
+            target, source, amount = register, h2 & 0xF, 0
+        elif h1 == 0xF8CD:
+            stored = [(h2 & 0xFFF, h2 >> 12)]
+        elif h1 == 0xE9CD:
+            stored = [((h2 & 0xFF) * 4, h2 >> 12), ((h2 & 0xFF) * 4 + 4, register)]
+        elif h1 == 0xE88D:
+            stored = [(4 * n, i) for n, i in enumerate(i for i in range(15) if h2 >> i & 1)]
+        moves_sp = False
+    if new is None and source in before:
+        new = target, before[source] + amount
+    written = _written(h1, h2)
+    is_call = h1 & 0xFF87 == 0x4780 if h2 is None else h1 & 0xF800 == 0xF000 and h2 & 0xD000 == 0xD000
+    keep_slots = not (moves_sp or 13 in written or is_call)
+    state = {k: v for k, v in before.items() if k not in written and (k < 16 or keep_slots)}
+    if new and not optional:
+        state[new[0]] = new[1] & 0xFFFFFFFF
+    for offset, register in stored:
+        state.pop(16 + offset, None)
+        if register in before and not optional:
+            state[16 + offset] = before[register]
+    return state
+
+
+def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, constants: set[int], sites: dict) -> bool:
+    """Record what the code does; returns whether it can run past its end.
+
+    branch may add positions of interest to sites; they get the constants known there.
+    """
     labels: set[int] = set()
     instructions, targets = [], {}  # instructions; where direct branches go
     stops, grown = set(), set()  # where execution does not continue; where SP moves down
@@ -414,6 +500,8 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, consta
                 code.indirect = True
             elif h1 & 0xFFE0 == 0xF380 and h2 & 0xFF00 == 0x8800 and h2 & 0x7F in (8, 9):
                 code.stack_switch = True
+            elif h1 & 0xFFE0 == 0xF380 and h2 == 0x880B:
+                code.stack_limit = True
             elif h1 == 0xF3EF and h2 & 0xF07F == 0x8009:
                 code.stack_switch = True
         known.step(data, pos, h1, h2)
@@ -434,6 +522,8 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, consta
             conditional = 4 - ((h1 & 0xF) & -(h1 & 0xF)).bit_length() + 1
     if any(target <= at <= pos for pos, target in targets.items() for at in grown):
         code.repeats = _repeats(instructions, targets, stops, grown)
+    if sites:
+        sites.update(_at_calls(instructions, targets, stops, data, sites))
     return open_end
 
 
@@ -457,7 +547,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
         begin = sections[section][4] + offset
         return data[begin : data.index(b"\0", begin)].decode("utf-8", "replace")
 
-    result = ObjectFile(linked=kind == 2)
+    result = ObjectFile(linked=kind == 2, hard_float=bool(struct.unpack_from("<I", data, 36)[0] & 0x400))
     symbols, by_section = [], {}
     maps: dict[int, list[tuple[int, bool]]] = {}
     for section in sections:
@@ -526,6 +616,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                     duplicates.add(label)
 
     constants: set[int] = set()
+    created: list[tuple[str, dict[int, int]]] = []
     for index, entries in by_section.items():
         origin = sections[index][3] if result.linked else 0
         base, length = sections[index][4], sections[index][5]
@@ -549,9 +640,11 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
             end = address + span if span else following
             code = Code("", "")
             relocs = relocations.get(index, {})
+            sites: dict[int, dict] = {}
+            creators: dict[int, str] = {}
 
             def branch(pos, distance, is_call, code=code, address=address, end=end, origin=origin,
-                       entries=entries, relocs=relocs):
+                       entries=entries, relocs=relocs, sites=sites, creators=creators):
                 if pos in relocs:
                     symbol, _ = relocs[pos]
                     name, value, _, info, where = symbols[symbol]
@@ -570,9 +663,12 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                     code.stray_jump |= not names
                     names = [_VENEER.sub(r"\1", n) for n in names]
                 (code.calls if is_call else code.jumps).update(names)
+                if result.linked and (creator := next((n for n in names if creates_tasks(n)), None)):
+                    sites[pos], creators[pos] = {}, creator
 
             code.own_labels = any(address < at & ~1 < end for at in labels.get(index, ()))
-            code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch, constants)
+            code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch, constants, sites)
+            created += [(creators[pos], values) for pos, values in sites.items()]
             if code.open_end and (after := next((a for a in range(end, end + 4) if a in groups), None)):
                 code.falls_into = groups[after][0][2]
             names = [e[2] for e in groups[address]]
@@ -598,6 +694,15 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                     # A stack pointer and then handlers: a vector table that starts the section.
                     table = itertools.takewhile(lambda word: not word or word in named, words[1:])
                     result.vectors.update(*(named[word] for word in table if word))
+
+        def read(address: int) -> int | None:
+            for section in sections:
+                if section[1] == 1 and section[2] & 2 and 0 <= address - section[3] <= section[5] - 4:
+                    return struct.unpack_from("<I", data, section[4] + address - section[3])[0]
+            return None
+
+        result.tasks = find_tasks(created, symbols, named, read)
+        result.main_stack = main_stack(symbols)
 
     # Split-off cold paths run on their parent's frame.
     for name in [n for n in result.functions if _COLD.search(n)]:
