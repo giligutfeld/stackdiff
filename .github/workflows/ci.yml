@@ -9,11 +9,41 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm
       - run: python -m unittest discover -s tests
       - run: python tests/fuzz.py 200
       - run: python tests/library_check.py
+  action:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+      - name: Build two versions, the second over budget
+        run: |
+          printf 'void use(char *p) { *p = 1; }\nint main(void) { volatile char b[SIZE]; use((char *)b); return b[0]; }\n' > main.c
+          for side in base:64 head:400; do
+            mkdir "${side%:*}"
+            (cd "${side%:*}" && arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -DSIZE="${side#*:}" \
+              -fstack-usage -fcallgraph-info=su -c ../main.c)
+          done
+          printf '[[entry]]\nname = "main"\nbudget = 256\n' > stackdiff.toml
+      - id: diff
+        continue-on-error: true
+        uses: ./
+        with:
+          base: base
+          head: head
+          comment: "false"
+      - name: The Action must fail and report the overrun
+        env:
+          OUTCOME: ${{ steps.diff.outcome }}
+          FAILED: ${{ steps.diff.outputs.failed }}
+          REPORT: ${{ steps.diff.outputs.markdown }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$FAILED" = true
+          grep -F "over budget" "$REPORT"

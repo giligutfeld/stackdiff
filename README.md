@@ -3,9 +3,39 @@
 Shows how a change affects worst-case stack usage on Cortex-M, and which call chain is responsible.
 It compares two GCC builds and writes Markdown and JSON. No runtime dependencies; needs Python 3.11+.
 
+## A real example
+
+littlefs commit [`0406442`](https://github.com/littlefs-project/littlefs/commit/0406442253dcb6b813e6ff9a1659bd418fd0fe96)
+gave files a single read/write position. Reading a file now flushes pending writes first, so
+`lfs_file_read` can reach the whole write path. Its own frame did not change, but its worst case more than tripled
+(Cortex-M4, `-Os`, GCC 13.2.1; excerpt):
+
 | Entry point | Base | Head | Change | Budget | |
 |---|--:|--:|--:|--:|---|
-| `lfs_mount` | 312 + ? | 384 + ? | +72 | 1024 | 🔺 grew |
+| `lfs_file_write` | 448 + ? | 440 + ? | -8 | 1024 | 🔽 shrank |
+| `lfs_file_read` | 168 + ? | 552 + ? | +384 | — | 🔺 grew |
+
+- +160: `lfs_deorphan` joined the deepest chain (160 bytes)
+- +88: `lfs_dir_fetch` joined the deepest chain (88 bytes)
+- +80: `lfs_file_write` joined the deepest chain (80 bytes)
+- +64: `lfs_file_flush` joined the deepest chain (64 bytes)
+- …
+- ❔ New unknown: **recursion**: `lfs_file_read` (`lfs_file_flush → lfs_file_read → lfs_file_sync → lfs_file_write`)
+
+| Deepest known call chain | Bytes | Was |
+|---|--:|--:|
+| `lfs_file_read` | 48 | 48 |
+| `lfs_file_flush` | 64 | — |
+| `lfs_file_write` | 80 | — |
+| `lfs_alloc` | 16 | — |
+| `lfs_deorphan` | 160 | — |
+| `lfs_dir_next` | 32 | — |
+| `lfs_dir_fetch` | 88 | — |
+| `lfs_bd_read` | 40 | 40 |
+| `lfs_bd_flush` | 24 | 24 |
+
+`+ ?` marks code whose stack use is not known, here mostly the block device callbacks and libc;
+see [What `+ ?` means](#what---means). This is an old commit, not a report about current littlefs.
 
 ## Use
 
@@ -16,7 +46,7 @@ arm-none-eabi-gcc ... -fstack-usage -fcallgraph-info=su -c file.c
 ```
 
 ```sh
-pip install .
+pip install git+https://github.com/giligutfeld/stackdiff@v0.1.0   # "stackdiff" on PyPI is another project
 stackdiff roots build                          # list candidate entry points
 stackdiff report build -c stackdiff.toml       # one build
 stackdiff diff base head -c stackdiff.toml --markdown report.md --json report.json
@@ -85,13 +115,13 @@ jobs:
   stack:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: head }
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: base, ref: "${{ github.event.pull_request.base.sha }}" }
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
       - run: make -C base && make -C head     # with the two flags above
-      - uses: giligutfeld/stackdiff@main
+      - uses: giligutfeld/stackdiff@v0.1.0
         with:
           base: base/build
           head: head/build
@@ -117,3 +147,7 @@ a read-only token, so they only get the summary. Build both sides with the same 
 - `python tests/fuzz.py 200`: random programs run in QEMU; measured stack must never exceed the prediction.
 - `python tests/library_check.py`: library estimates against measured use.
 - `tools/history.py`: replays a project's history; configurations are in `examples/`.
+
+## License
+
+MIT
