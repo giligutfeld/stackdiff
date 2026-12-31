@@ -48,7 +48,8 @@ def main() -> int:
     log = git(args.repo, "log", "--first-parent", f"-n{args.count}", "--format=%H%x09%cs%x09%s", "HEAD",
               "--", *args.paths)
     commits = [line.split("\t", 2) for line in log.splitlines()][::-1]
-    totals = dict.fromkeys(("compared", "changed", "grew", "new unknowns", "build failed", "analysis failed"), 0)
+    totals = dict.fromkeys(("compared", "changed", "grew", "new unknowns", "build failed", "analysis failed",
+                            "no entry point yet"), 0)
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp, "src")
         git(args.repo, "worktree", "add", "--detach", str(source), commits[0][0])
@@ -67,7 +68,13 @@ def main() -> int:
                     continue
                 if previous:
                     try:
-                        report = compare(previous, current, present(config, previous, current))
+                        here = present(config, previous, current)
+                        if not here.entries:
+                            totals["no entry point yet"] += 1
+                            shutil.rmtree(previous)
+                            previous = current
+                            continue
+                        report = compare(previous, current, here)
                     except StackDiffError as error:
                         totals["analysis failed"] += 1
                         print(f"{commit[:9]} {date} {error}")

@@ -161,6 +161,8 @@ input. The files in [`examples/`](examples) are for real projects.
 - Interrupts are separate entry points. Their nesting is not added to the interrupted code's stack.
 - Every path in the call graph counts, including ones that cannot happen at run time. Read a total as a worst case,
   not as a measurement.
+- Task sizes and callbacks are proven for normal programs. Code that changes itself, computes a function's address from
+  another one's, or replaces the kernel's create functions with ones that treat their arguments differently can mislead it.
 - Tasks created from an array in a loop, and the idle and timer tasks with static allocation, get no size from the image.
 - A `switch` compiled to a jump table is occasionally reported as a function pointer (Cortex-M0 mostly).
 - A jump table written by hand in inline assembly can look like a `switch` and go unreported.

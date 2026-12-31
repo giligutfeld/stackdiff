@@ -26,20 +26,18 @@ class Creator:
     entry: int | str  # the task function, or its name when it is always the same
     size: int  # the stack size
     unit: int = 1  # bytes per unit of that size
-    memory: tuple[int, ...] = ()  # the stack and the control block, which no two tasks share
     context: bool = True  # whether a switch saves the other registers on the task's stack too
     wrapper: str = ""  # the function that calls the task
 
 
-_ZEPHYR = Creator(3, 2, memory=(0, 1), context=False, wrapper="z_thread_entry")
-_THREADX = Creator(2, 5, memory=(0, 4), wrapper="_tx_thread_shell_entry")
+_ZEPHYR = Creator(3, 2, context=False, wrapper="z_thread_entry")
+_THREADX = Creator(2, 5, wrapper="_tx_thread_shell_entry")
 _FREERTOS = Creator(0, 2, 4)
-_FREERTOS_STATIC = Creator(0, 2, 4, memory=(5, 6))
 _CREATORS = {
     "xTaskCreate": _FREERTOS,
-    "xTaskCreateStatic": _FREERTOS_STATIC,
+    "xTaskCreateStatic": _FREERTOS,
     "xTaskCreateAffinitySet": _FREERTOS,
-    "xTaskCreateStaticAffinitySet": _FREERTOS_STATIC,
+    "xTaskCreateStaticAffinitySet": _FREERTOS,
     "osThreadNew": Creator(0, _ATTRIBUTES),
     "_tx_thread_create": _THREADX,
     "_txe_thread_create": _THREADX,
@@ -128,27 +126,35 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
         after = bisect_right(objects, (address, _LIMIT << 8))
         return max((end - address for _, end in objects[max(after - 8, 0) : after]), default=0)
 
+    def addresses(arguments: list) -> set[int]:
+        """What tells tasks apart in the first arguments. A name can be at a low address, but it is the second."""
+        return {value for n, value in enumerate(arguments[:4]) if value and (n == 1 or value >= _LIMIT or room(value))}
+
     calls = _calls(image, creations, named)
-    owners = {}  # tasks by the memory that they were created with
-    for name, _, arguments, _ in calls:
-        if name in _CREATORS and isinstance(entry := _CREATORS[name].entry, int) and arguments[entry] in named:
-            owners |= {arguments[n]: arguments[entry] for n in _CREATORS[name].memory if arguments[n]}
+    owners: dict[int, set] = {}  # tasks by what they were created with
+    unread = set()  # what calls were given that do not show which task they create
     moved: dict[int, list] = {}  # calls of copies that the optimiser made
     for name, target, arguments, members in calls:
         source = _CLONE.sub("", name)
         creator = _CREATORS[source]
         if source != name:
             entries = [] if isinstance(creator.entry, str) else [n for n in range(creator.entry + 1) if arguments[n] in named]
-            if len(entries) == 1:
-                moved.setdefault(target, []).append((source, creator, entries[0], arguments, members))
+            entry = entries[0] if len(entries) == 1 else None
+            if entry is not None:
+                moved.setdefault(target, []).append((source, creator, entry, arguments, members))
         elif isinstance(creator.entry, str):
             add([creator.entry], arguments[creator.size], source, creator)
         else:
             size = attribute(arguments[2], members[2]) if creator.size == _ATTRIBUTES else arguments[creator.size]
-            tasks_here = {arguments[creator.entry]} if arguments[creator.entry] else {
-                owners.get(arguments[n]) for n in creator.memory}
-            for task in tasks_here:
-                add(named.get(task, []), size and size * creator.unit, source, creator)
+            entry = None if arguments[creator.entry] is None else creator.entry
+            if entry is not None:
+                add(named.get(arguments[entry], []), size and size * creator.unit, source, creator)
+        if isinstance(creator.entry, int):
+            if entry is None:
+                unread |= addresses(arguments)
+            else:
+                for address in addresses(arguments):
+                    owners.setdefault(address, set()).add((arguments[entry], source))
 
     for target, calls in moved.items():
         # Arguments that never change are gone from a copy, so the others are elsewhere. One of them is the
@@ -170,6 +176,8 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
         sizes = columns[0] if len(columns) == 1 else [None] * len(calls)
         for (source, creator, entry, arguments, _), size in zip(calls, sizes):
             add(named[arguments[entry]], size, source, creator)
+    for task, source in {owner for address in unread for owner in owners.get(address, ())}:
+        add(named.get(task, []), None, source, _CREATORS[source])  # it may be created again, with another stack
 
     for label, address, _, info, _ in symbols:
         if info & 0xF == 1 and _ZEPHYR_STATIC.match(label):

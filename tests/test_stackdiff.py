@@ -971,7 +971,10 @@ class ObjectTests(Case):
                 int main(void) { osThreadNew(one, (void *)&c1, &attr); osThreadNew(two, (void *)&c2, &attr); return n; }""",
             "same handle": """void *volatile hook = two; void *handle; N int xTaskCreate(void *f, const char *name, unsigned words, void *p, unsigned priority, void **to)
                 { n = words; *to = f; return 1; }
-                int main(void) { xTaskCreate(one, "", 256, 0, 1, &handle); xTaskCreate(hook, "", 64, 0, 1, &handle); xTaskCreate(two, "", n, 0, 1, 0); return n; }""",
+                int main(void) { xTaskCreate(one, "one", 256, 0, 1, &handle); xTaskCreate(hook, "hook", 64, 0, 1, &handle); xTaskCreate(two, "", n, 0, 1, 0); return n; }""",
+            "created again by a call that hides it": """void *volatile again = one; N int xTaskCreate(void *f, const char *name, unsigned words)
+                { n = words + (int)f + *name; return 1; }
+                int main(void) { xTaskCreate(one, "one", 256); xTaskCreate(again, "one", 64); xTaskCreate(two, "two", n); return n; }""",
         }
         for name, source in cases.items():
             with self.subTest(name):
