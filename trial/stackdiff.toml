@@ -1,0 +1,5 @@
+[[entry]]
+name = "main"
+budget = 256
+[policy]
+fail_on = ["budget"]
