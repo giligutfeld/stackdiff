@@ -5,8 +5,10 @@ from dataclasses import dataclass, field, replace
 from . import StackDiffError
 from .build import Build, Edge, Function, Unknown
 from .config import Config
+from .newlib import AT_MOST_ONCE
 
 _SEARCH_LIMIT = 20_000
+_ROUND_LIMIT = 1_000
 
 
 @dataclass
@@ -24,6 +26,7 @@ class Finding:
     path: list[str]
     file: str
     sites: set[str]
+    function: Function | None = None
 
 
 @dataclass
@@ -36,6 +39,9 @@ class Depth:
 def apply_assumptions(build: Build, config: Config) -> tuple[dict[str, int], list[str]]:
     """Fold user-supplied facts into the graph; returns recursion limits by id."""
     limits, warnings = {}, []
+    for name in {*config.assume, *(c for fact in config.assume.values() for c in fact.calls or ())}:
+        if build.linker and not build.find(name):
+            build.linker.add(name)
     for name, fact in config.assume.items():
         functions = build.find(name)
         if not functions and (external := build.functions.get(f"external::{name}")):
@@ -49,7 +55,8 @@ def apply_assumptions(build: Build, config: Config) -> tuple[dict[str, int], lis
             if fact.frame is not None:
                 function.frame = fact.frame
                 # Without a body, what the function calls stays unknown.
-                known = {"dynamic", "assembly"} | (set() if function.id.startswith("external::") else {"external"})
+                bodiless = function.id.startswith("external::") and not function.library
+                known = {"dynamic", "assembly"} | (set() if bodiless else {"external"})
                 function.unknowns = {u for u in function.unknowns if u.kind not in known}
             if fact.calls is not None:
                 function.unknowns = {u for u in function.unknowns if u.kind != "indirect"}
@@ -142,10 +149,18 @@ class Analysis:
                     deepest[0], [(member, 0, True), *deepest[1]])
             return
         limits = {i: self.limits[i] for i in group if i in self.limits}
+        if all(functions[i].library for i in group):
+            limits = {i: 1 for i in group if functions[i].name in AT_MOST_ONCE} | limits
         if limits:
             # Between two entries to limited functions, every other one runs at most once,
             # unless some cycle avoids the limited functions altogether.
             free = [i for i in group if i not in limits]
+            loops = _components({i: replace(functions[i], edges=[
+                e for e in functions[i].edges if e.target in free]) for i in free})
+            if sum(limits.values()) <= _ROUND_LIMIT and all(
+                    len(loop) == 1 and all(e.target != loop[0] for e in functions[loop[0]].edges) for loop in loops):
+                self._bounded(limits, [loop[0] for loop in loops], exits)
+                return
             fixed = sum(functions[i].frame * count for i, count in limits.items())
             other, rounds = sum(functions[i].frame for i in free), sum(limits.values())
             rest = max(
@@ -155,8 +170,7 @@ class Analysis:
             for member in group:
                 own = fixed + other * (rounds + (member not in limits))
                 self.best[member] = (own + rest[0], [(member, own, False), *rest[1]])
-            for loop in _components({i: replace(functions[i], edges=[
-                    e for e in functions[i].edges if e.target in free]) for i in free}):
+            for loop in loops:
                 edges = [e for i in loop for e in functions[i].edges if e.target in loop]
                 if not all(e.tail for e in edges):
                     self._mark_cycle(loop)
@@ -164,6 +178,37 @@ class Analysis:
         self._mark_cycle(group)
         for member in group:
             self.best[member] = self._simple_path(member, members, exits)
+
+    def _bounded(self, limits: dict[str, int], free: list[str], exits: dict) -> None:
+        """Deepest walk that enters limited functions at most as often as they allow together.
+
+        free: the other functions of the cycle, callees first.
+        """
+        functions, rounds = self.build.functions, sum(limits.values())
+        levels: list[dict[str, tuple[int, str]]] = []  # by entries left: bytes and the next function
+        for left in range(rounds + 1):
+            level: dict[str, tuple[int, str]] = {}
+            for member in [*free, *limits]:
+                best = exits[member][0], ""
+                for target in {e.target for e in functions[member].edges if e.target in exits}:
+                    if target not in limits:
+                        below = level[target][0]
+                    elif left:
+                        below = levels[left - 1][target][0]
+                    else:
+                        continue
+                    best = max(best, (functions[member].frame + below, target))
+                level[member] = best
+            levels.append(level)
+        for start in exits:
+            member, left, used = start, rounds - (start in limits), {}
+            value = levels[left][start][0]
+            while following := levels[left][member][1]:
+                used[member] = used.get(member, 0) + functions[member].frame
+                member, left = following, left - (following in limits)
+            for step, size, _ in (rest := exits[member][1])[:1]:
+                used[step] = used.get(step, 0) + size
+            self.best[start] = value, [*((i, size, False) for i, size in used.items()), *rest[1:]]
 
     def _mark_cycle(self, group: list[str]) -> None:
         names = sorted({self.build.functions[i].label for i in group})
@@ -206,13 +251,13 @@ class Analysis:
         steps = [self._step(*item) for item in chain]
         if overhead:
             steps.insert(0, Step("(overhead)", "configured overhead", "", overhead))
-        return Depth(value + overhead, steps, self._unknowns([r.id for r in roots]))
+        return Depth(value + overhead, steps, self.unknowns([r.id for r in roots]))
 
     def _step(self, identity: str, size: int, tail: bool) -> Step:
         function = self.build.functions[identity]
         return Step(function.key, function.label, function.path, size, tail)
 
-    def _unknowns(self, roots: list[str]) -> list[Finding]:
+    def unknowns(self, roots: list[str]) -> list[Finding]:
         functions = self.build.functions
         parent = {root: None for root in roots}
         queue, found, cycles = list(roots), {}, set()
@@ -229,7 +274,7 @@ class Analysis:
                     while at is not None:
                         path.append(functions[at].label)
                         at = parent[at]
-                    found[same] = Finding(unknown, path[::-1], file, set())
+                    found[same] = Finding(unknown, path[::-1], file, set(), functions[identity])
                 found[same].sites.add(unknown.detail)
             for edge in functions[identity].edges:
                 if edge.target not in parent:
@@ -251,4 +296,4 @@ class Analysis:
     def roots(self) -> list[Function]:
         called = {e.target for f in self.build.functions.values() for e in f.edges if e.target != f.id}
         return [f for f in self.build.functions.values()
-                if f.id not in called and not f.id.startswith("external::")]
+                if f.id not in called and not f.library and not f.id.startswith("external::")]

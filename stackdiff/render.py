@@ -127,6 +127,8 @@ def markdown(report: Report) -> str:
     if any(d and d.unknowns for e in report.entries for d in (e.base, e.head)):
         lines += ["`+ ?` means the total also includes code whose stack use is unknown, "
                   "so staying within budget is not proven.", ""]
+    if report.measured:
+        lines += [f"{report.measured} library function(s) in these totals were measured from machine code.", ""]
     for item in interesting:
         lines += _section(item)
     if report.uncovered:
@@ -145,7 +147,7 @@ def markdown(report: Report) -> str:
     if grouped:
         lines += [f"<details><summary>All unknowns ({len(grouped)})</summary>", "",
                   "| Unknown | Entry points |", "|---|---|"]
-        for found, names in list(grouped.values())[:60]:
+        for found, names in sorted(grouped.values(), key=lambda g: -len(g[1]))[:60]:
             where = ", ".join(_code(n) for n in names[:4]) + (f" +{len(names) - 4}" if len(names) > 4 else "")
             lines.append(f"| {_finding(found)} | {where} |")
         if len(grouped) > 60:
@@ -187,6 +189,7 @@ def as_json(report: Report) -> dict:
         "schema": 1,
         "failed": report.failed,
         "warnings": report.warnings,
+        "measured_library_functions": report.measured,
         "uncovered_growth": [
             {"function": c.label, "location": c.location, "before": c.before, "after": c.after}
             for c in report.uncovered

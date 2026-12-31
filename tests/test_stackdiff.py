@@ -16,7 +16,6 @@ from stackdiff.ci import parse_ci  # noqa: E402
 from stackdiff.cli import main  # noqa: E402
 from stackdiff.config import parse_config  # noqa: E402
 from stackdiff.diff import compare  # noqa: E402
-from stackdiff.library import measure  # noqa: E402
 from stackdiff.render import as_json, markdown  # noqa: E402
 
 MAIN = '[[entry]]\nname = "main"\n'
@@ -117,6 +116,14 @@ class UnknownTests(Case):
     def test_recursion_entered_beside_the_limited_function(self):
         head = self.build("h", a=ci({"main": 8, "f": 100, "g": 10}, "main>g g>f f>g"))
         self.assertEqual(self.entry(head, config=MAIN + "[assume.f]\nrecursion = 1\n").head.bytes, 8 + 10 + 100 + 10)
+
+    def test_limited_recursion_takes_the_deepest_order_of_calls(self):
+        head = self.build("h", a=ci({"main": 8, "f": 10, "g": 20, "h": 50, "leaf": 100},
+                                    "main>f f>g g>f f>h h>f g>leaf"))
+        depth = self.entry(head, config=MAIN + "[assume.f]\nrecursion = 2\n").head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 10 + 50 + 10 + 20 + 100, set()))
+        self.assertEqual([(s.label, s.bytes) for s in depth.chain],
+                         [("main", 8), ("f", 2 * 10), ("h", 50), ("g", 20), ("leaf", 100)])
 
     def test_frame_of_a_missing_function_does_not_cover_its_callees(self):
         depth = self.entry(self.build("h", a=ci({"main": 8}, "main>f")), config=MAIN + "[assume.f]\nframe = 8\n").head
@@ -237,6 +244,29 @@ class InputTests(Case):
         (self.root / "empty").mkdir()
         self.assertEqual(main(["report", str(self.root / "empty"), "-c", str(config)]), 2)
 
+    def test_init_writes_a_config_that_works_once_answered(self):
+        head = self.build("h", a=ci({"main": 8, "SysTick_Handler": 40, "f": 16, "g": 24, "a.c:job": 64},
+                                    "main>f f>g g>f g>*"), b=ci({"b.c:job": 32}, "", "b.c"))
+        config = self.root / "stackdiff.toml"
+        self.assertEqual(main(["init", str(head), "-o", str(config)]), 0)
+        text = config.read_text()
+        self.assertEqual(main(["init", str(head), "-o", str(config)]), 2)
+        self.assertEqual(config.read_text(), text)
+        report = compare(None, head, parse_config(text))
+        self.assertEqual([e.entry.name for e in report.entries], ["main", "SysTick_Handler", "a.c:job", "b.c:job"])
+
+        for line in ('[assume."g"]', "recursion = ?", 'calls = ["?"]'):
+            self.assertIn("# " + line, text)
+            text = text.replace("# " + line, line)
+        with self.assertRaises(StackDiffError):
+            parse_config(text)
+        text = text.replace("recursion = ?", "recursion = 1")
+        with self.assertRaisesRegex(StackDiffError, "not found"):
+            compare(None, head, parse_config(text))
+        text = text.replace('["?"]', '["b.c:job"]')
+        depth = compare(None, head, parse_config(text)).entries[0].head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 16 + 24 + 32, set()))
+
     def test_markdown_survives_hostile_names_and_huge_reports(self):
         names = {f"f{i}|`<b>": 10 for i in range(3000)}
         chain = " ".join(f"{a}=>{b}" for a, b in zip(["main", *names], names))
@@ -329,12 +359,120 @@ class ObjectTests(Case):
         self.assertTrue(report.failed)
         self.assertTrue(any("stale" in w for w in report.warnings))
 
+    def archive(self, name: str = "lib", **sources: str) -> Path:
+        folder = self.compile(name, **sources)
+        subprocess.run(["arm-none-eabi-ar", "rc", "l.a", *(f"{n}.o" for n in sources)], cwd=folder, check=True)
+        return folder / "l.a"
+
     def test_library_covers_weak_and_strong_definitions(self):
-        folder = self.compile("lib", a="__attribute__((weak)) int f(void) { return 0; }",
-                              b="int f(void) { volatile char a[64]; a[0] = 1; return a[0]; }")
-        subprocess.run(["arm-none-eabi-ar", "rc", "l.a", "a.o", "b.o"], cwd=folder, check=True)
-        library = measure([str(folder / "l.a")])
-        self.assertEqual(library.best[library.exported["f"]][0], 64)
+        library = self.archive(a="__attribute__((weak)) int f(void) { return 0; }",
+                               b="int f(void) { volatile char a[64]; a[0] = 1; return a[0]; }")
+        head = self.compile("h", a="int f(void); int main(void) { return f() + 1; }")
+        depth = self.entry(head, config=f'libraries = ["{library}"]\n' + MAIN).head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 64, set()))
+
+    def test_library_code_calls_back_into_the_build(self):
+        library = self.archive(
+            a="int hook(int); static __attribute__((noinline)) int in(int x) { volatile char b[32]; b[x] = 1; return hook(x) + b[0]; }"
+              " int alloc(int x) { return in(x) + 1; }",
+            b="int hook(int x) { volatile char b[500]; b[x] = 1; return b[0]; }")
+        head = self.compile("h", a="int alloc(int); int hook(int x) { volatile char b[96]; b[x] = 1; return b[0]; }"
+                                   "int main(void) { return alloc(1) + 1; }")
+        self.assertEqual(self.kinds(self.entry(head).head), {"external"})
+        config = f'libraries = ["{library}"]\n' + MAIN
+        depth = self.entry(head, config=config).head
+        self.assertEqual([s.label for s in depth.chain], ["main", "alloc", "in", "hook"])
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 8 + 40 + 96, set()))
+
+    def test_library_can_be_the_linked_image_of_each_build(self):
+        app = "int f(void); int main(void) { return f() + 1; }"
+        builds = []
+        for name, size in (("b", 64), ("h", 160)):
+            head = self.compile(name, a=app)
+            asm = f".syntax unified\n.thumb\n.global f\n.thumb_func\nf: push {{r4,lr}}\n sub sp, #{size}\n add sp, #{size}\n pop {{r4,pc}}\n"
+            subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-nostdlib", "-Wl,-emain", "-x", "assembler", "-",
+                            "-x", "none", "a.o", "-o", "app.elf"], cwd=head, input=asm, text=True, check=True)
+            builds.append(head)
+        entry = self.entry(builds[1], builds[0], 'libraries = ["app.elf"]\n' + MAIN)
+        self.assertEqual((entry.base.bytes, entry.head.bytes), (8 + 8 + 64, 8 + 8 + 160))
+        self.assertEqual([(c.label, c.delta) for c in entry.causes], [("f", 96)])
+        self.assertEqual(self.kinds(entry.head), set())
+
+    def test_library_code_that_cannot_be_measured_stays_unknown(self):
+        for name, body in (("loop", "1: push {r0}\n subs r0, #1\n bne 1b\n mov sp, r1\n bx lr"),
+                           ("alloca", "sub sp, r0\n bx lr"), ("pointer", "bx r0")):
+            with self.subTest(name):
+                head = self.compile(name, a="void f(int); int main(void) { f(3); return 1; }")
+                asm = f".syntax unified\n.thumb\n.global f\n.thumb_func\nf: {body}\n"
+                subprocess.run(["arm-none-eabi-as", "-mcpu=cortex-m4", "-o", "f.lib"], cwd=head, input=asm, text=True, check=True)
+                kinds = self.kinds(self.entry(head, config='libraries = ["f.lib"]\n' + MAIN).head)
+                self.assertEqual(kinds, {"indirect" if name == "pointer" else "assembly"})
+
+    def test_pointer_targets_may_be_library_functions(self):
+        library = self.archive(a="int put(int x) { volatile char b[88]; b[x] = 1; return b[0]; }")
+        head = self.compile("h", a="extern int (*volatile out)(int); int main(void) { return out(1) + 1; }")
+        config = f'libraries = ["{library}"]\n{MAIN}[assume.main]\ncalls = ["put"]\n'
+        depth = self.entry(head, config=config).head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 88, set()))
+
+    def test_newlib_stream_pointer_is_followed_unless_someone_can_change_it(self):
+        close = "int __sclose(void *c) { volatile char b[64]; b[0] = 1; return b[0]; }"
+        user = "int _fclose_r(void *, void *); int main(void) { return _fclose_r(0, 0) + 1; }"
+        for name, parts, app, kinds in (
+                ("known", {"b": close}, user, set()),
+                ("other_library", {}, user, {"indirect"}),
+                ("replaced", {"b": close}, user + "void *funopen(void); void *open(void) { return funopen(); }", {"indirect"})):
+            with self.subTest(name):
+                library = self.archive(name + "_lib", a="int _fclose_r(void *r, int (**f)(void *)) { return (*f)(f) + 1; }", **parts)
+                depth = self.entry(self.compile(name, a=app), config=f'libraries = ["{library}"]\n' + MAIN).head
+                self.assertEqual(self.kinds(depth), kinds)
+                self.assertEqual(depth.bytes, 8 + 8 + (0 if kinds else 64))
+
+    def test_newlib_recursion_is_bounded_only_inside_the_library(self):
+        library = self.archive(
+            a="int __sbprintf(int), _write(int); int _vfprintf_r(int x) { return x ? __sbprintf(x) + 1 : _write(x) + 1; }",
+            b="int _vfprintf_r(int); int __sbprintf(int x) { volatile char b[88]; b[x] = 1; return _vfprintf_r(0) + b[0]; }")
+        user = "int _vfprintf_r(int); int main(void) { return _vfprintf_r(1) + 1; } int _write(int x) { return %s; }"
+        config = f'libraries = ["{library}"]\n' + MAIN
+        depth = self.entry(self.compile("plain", a=user % "x"), config=config).head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 8 + (88 + 8) + 8, set()))
+        depth = self.entry(self.compile("reentrant", a=user % "_vfprintf_r(x) + 1"), config=config).head
+        self.assertEqual(self.kinds(depth), {"recursion"})
+
+    def test_equally_named_statics_of_a_linked_image_stay_apart(self):
+        helper = "static __attribute__((noinline)) int in(int x) { volatile char b[%d]; b[x] = 1; return b[0]; }"
+        library = self.compile("lib", a=helper % 32 + "int one(int x) { return in(x) + 1; }",
+                               b=helper % 160 + "int two(int x) { return in(x) + 1; }")
+        subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-nostdlib", "-Wl,-eone", "a.o", "b.o",
+                        "-o", "app.elf"], cwd=library, check=True)
+        head = self.compile("h", a="int one(int), two(int); int main(void) { return one(1) + 1; } int task(void) { return two(1) + 1; }")
+        config = f'libraries = ["{library}/app.elf"]\n{MAIN}[[entry]]\nname = "task"\n'
+        report = compare(None, head, parse_config(config))
+        self.assertEqual([e.head.bytes for e in report.entries], [8 + 8 + 32, 8 + 8 + 160])
+        self.assertEqual(report.measured, 4)
+
+    def test_init_recognises_the_vector_table(self):
+        head = self.compile("h", a="""void tick(void) {} void job(void) {} void unused(void) {} int main(void) { return 0; }
+            __attribute__((section(".isr_vector"))) void (*const table[])(void) = { tick };
+            void (*volatile task)(void) = job;""")
+        config = self.root / "c.toml"
+        main(["init", str(head), "-o", str(config)])
+        names = [e.name for e in parse_config(config.read_text()).entries]
+        self.assertEqual(names, ["main", "tick", "job", "unused"])
+        self.assertEqual(config.read_text().count("overhead"), 1)
+
+    def test_registers_saved_for_variadic_and_struct_arguments_are_counted(self):
+        """GCC's own figures leave these registers out."""
+        source = """#include <stdarg.h>
+            struct s { int a[6]; }; int use(void *); int list(int, va_list);
+            int variadic(int n, ...) { va_list v; va_start(v, n); int r = list(n, v); va_end(v); return r; }
+            int by_value(struct s s) { return use(&s) + 1; }"""
+        for cpu in "cortex-m0", "cortex-m4":
+            build = load_build(self.compile(cpu, cpu, a=source))
+            for name, bytes_ in (("variadic", 16 + 16), ("by_value", 8 + 16)):
+                with self.subTest(cpu=cpu, name=name):
+                    function = build.find(name)[0]
+                    self.assertEqual((function.frame, function.unknowns), (bytes_, set()))
 
     def test_large_cortex_m0_frame_does_not_hide_assembly(self):
         body = 'volatile char b[2000]; b[0] = 1; %s return b[0];'

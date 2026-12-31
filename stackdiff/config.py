@@ -29,6 +29,7 @@ class Config:
     entries: list[Entry] = field(default_factory=list)
     assume: dict[str, Assumption] = field(default_factory=dict)
     exclude: list[str] = field(default_factory=list)
+    libraries: list[str] = field(default_factory=list)
     fail_on: list[str] = field(default_factory=lambda: ["budget"])
     growth_bytes: int = 0
 
@@ -63,8 +64,9 @@ def parse_config(text: str) -> Config:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise StackDiffError(f"invalid config: {error}") from None
-    _check_keys(raw, {"entry", "assume", "exclude", "policy"}, "config")
-    config = Config(exclude=_names(raw, "exclude", "config", []))
+    _check_keys(raw, {"entry", "assume", "exclude", "libraries", "policy"}, "config")
+    config = Config(exclude=_names(raw, "exclude", "config", []),
+                    libraries=_names(raw, "libraries", "config", []))
 
     entries = raw.get("entry", [])
     if not isinstance(entries, list):

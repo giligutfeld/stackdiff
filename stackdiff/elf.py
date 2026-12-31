@@ -8,8 +8,10 @@ scan its Thumb code for exactly those facts.
 import re
 import struct
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, field, replace
 
+_ADDRESS = {2, 3, 26, 43, 44, 47, 48, 96}  # R_ARM_ABS32, REL32, GOT_BREL, (THM_)MOVW/MOVT, GOT_PREL
 _CALL, _JUMPS = 10, {30, 51, 102, 103}  # R_ARM_THM_CALL, R_ARM_THM_JUMP*
 _COLD = re.compile(r"\.cold(\.\d+)?$")
 _VENEER = re.compile(r"^__(.+)_veneer$")
@@ -25,6 +27,8 @@ class Code:
     pushed: int = 0
     register_adjust: bool = False  # SP moved by an amount we could not resolve
     realign: int = 0  # most that rounding SP down can add
+    spilled: int = 0  # argument registers stored next to stack arguments on entry
+    repeats: bool = False  # SP moves down inside a loop
     stack_switch: bool = False
     indirect: bool = False
     stray_jump: bool = False  # branches into the middle of other code
@@ -47,6 +51,8 @@ class Code:
 class ObjectFile:
     functions: dict[str, Code] = field(default_factory=dict)
     aliases: dict[str, list[str]] = field(default_factory=dict)
+    taken: set[str] = field(default_factory=set)  # symbols used by address instead of called
+    vectors: set[str] = field(default_factory=set)  # those used in a section named like a vector table
     compiler: str = ""
     linked: bool = False
 
@@ -251,10 +257,37 @@ def _ends_flow(h1: int, h2: int | None) -> bool:
             or (h1 & 0xFF70 == 0xF850 and h2 >> 12 == 15))
 
 
+def _table_jump(h1: int, h2: int | None) -> bool:
+    if h2 is None:
+        return h1 & 0xFF87 in (0x4687, 0x4487) and h1 >> 3 & 0xF != 14
+    return h1 == 0xE8DF or (h1 & 0xFF70 == 0xF850 and h2 >> 12 == 15 and h1 & 0xF != 13)
+
+
+def _repeats(instructions: list, targets: dict[int, int], stops: set[int], points: set[int]) -> bool:
+    """Whether execution can come back to any of these points."""
+    order = [pos for pos, _, _ in instructions]
+    after = {}
+    for number, (pos, h1, h2) in enumerate(instructions):
+        following = order[number + 1 : number + 2] if pos not in stops else []
+        if _table_jump(h1, h2) or (following and following[0] != pos + (2 if h2 is None else 4)):
+            following = order  # a table, possibly read by the function just called: anywhere
+        after[pos] = [*following, targets[pos]] if pos in targets else following
+    for start in points:
+        queue, seen = list(after[start]), set()
+        while queue:
+            if (pos := queue.pop()) == start:
+                return True
+            if pos not in seen:
+                seen.add(pos)
+                queue += after.get(pos, [])
+    return False
+
+
 def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> bool:
     """Record what the code does; returns whether it can run past its end."""
     labels: set[int] = set()
-    instructions = []
+    instructions, targets = [], {}  # instructions; where direct branches go
+    stops, grown = set(), set()  # where execution does not continue; where SP moves down
     pos = start
     while pos + 2 <= end:
         if is_data(pos):
@@ -273,7 +306,8 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
             elif h1 & 0xF000 == 0xD000 and h1 >> 8 & 0xF < 14:
                 distance = _signed(h1 & 0xFF, 8) * 2
             elif h1 & 0xF500 == 0xB100:
-                labels.add(pos + 4 + ((h1 >> 9 & 1) << 6 | (h1 >> 3 & 0x1F) << 1))
+                targets[pos] = pos + 4 + ((h1 >> 9 & 1) << 6 | (h1 >> 3 & 0x1F) << 1)
+                labels.add(targets[pos])
         elif h1 & 0xF800 == 0xF000 and h2 & 0x8000:
             if h2 & 0x5000:
                 distance, is_call = _long_branch(h1, h2), h2 & 0x5000 == 0x5000
@@ -282,14 +316,19 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
                 distance = _cond_branch(h1, h2)
         if distance is not None:
             labels.add(pos + 4 + distance)
+            if not is_call:
+                targets[pos] = pos + 4 + distance
             branch(pos, distance, bool(is_call))
         pos += 2 if h2 is None else 4
 
     known, open_end, conditional = _Registers(), True, 0
     frame_pointer = _frame_pointer(instructions)
 
-    def grow(amount: int) -> None:
+    def grow(amount: int, spill: bool = False) -> None:
+        if spill and not code.pushed and amount <= 16:
+            code.spilled = amount
         code.pushed += amount
+        grown.add(pos)
 
     def adjust(amount: int | None) -> None:
         if amount is None:
@@ -308,9 +347,9 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
             known.forget()
         if h2 is None:
             if h1 & 0xFE00 == 0xB400:
-                grow(4 * (h1 & 0x1FF).bit_count())
+                grow(4 * (h1 & 0x1FF).bit_count(), h1 & 0x1FF in (0x8, 0xC, 0xE, 0xF))  # up to and with r3
             elif h1 & 0xFF80 == 0xB080:
-                grow(4 * (h1 & 0x7F))
+                grow(4 * (h1 & 0x7F), True)
             elif h1 & 0xFF87 == 0x4485:
                 adjust(known.values.get(h1 >> 3 & 0xF))
             elif h1 & 0xFF87 == 0x4685:
@@ -318,7 +357,9 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
             elif h1 & 0xFF87 in (0x4780, 0x4700, 0x4687, 0x4487):
                 register = h1 >> 3 & 0xF
                 table_jump = h1 & 0xFF00 != 0x4700 and register in known.table
-                code.indirect |= h1 & 0xFF87 == 0x4780 or (register != 14 and not table_jump)
+                # Without pop {pc} to skip the spilled arguments, Cortex-M0 returns through a register.
+                returns = h1 & 0xFF87 == 0x4700 and code.spilled and register in known.popped
+                code.indirect |= h1 & 0xFF87 == 0x4780 or (register != 14 and not table_jump and not returns)
         else:
             base, single = h1 & 0xF, h1 & 0xFE80 == 0xF800
             if base == 13:
@@ -368,17 +409,23 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
             code.ends_in_call = h1 & 0xFF87 == 0x4780 if h2 is None else (
                 h1 & 0xF800 == 0xF000 and h2 & 0xD000 == 0xD000)
         if ends:
+            stops.add(pos)
             known.forget()
         if conditional:
             conditional -= 1
             known.forget()
         elif h2 is None and h1 & 0xFF00 == 0xBF00 and h1 & 0xF:
             conditional = 4 - ((h1 & 0xF) & -(h1 & 0xF)).bit_length() + 1
+    if any(target <= at <= pos for pos, target in targets.items() for at in grown):
+        code.repeats = _repeats(instructions, targets, stops, grown)
     return open_end
 
 
-def parse_object(data: bytes) -> ObjectFile | None:
-    """Read a 32-bit ARM object or linked image; None for anything else."""
+def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
+    """Read a 32-bit ARM object or linked image; None for anything else.
+
+    split_names: call same-named statics of a linked image "name@address" instead of leaving them out.
+    """
     if len(data) < 52 or data[:6] != b"\x7fELF\x01\x01":
         return None
     kind, machine = struct.unpack_from("<HH", data, 16)
@@ -417,6 +464,7 @@ def parse_object(data: bytes) -> ObjectFile | None:
                 by_section.setdefault(index, []).append((value & ~1, length, label, info >> 4))
 
     relocations: dict[int, dict[int, tuple[int, int]]] = {}
+    used: dict[int, set[int]] = {}
     for section in sections:
         if section[1] == 9:
             target = relocations.setdefault(section[7], {})
@@ -424,6 +472,22 @@ def parse_object(data: bytes) -> ObjectFile | None:
                 where, info = struct.unpack_from("<II", data, offset)
                 if info & 0xFF == _CALL or info & 0xFF in _JUMPS:
                     target[where] = (info >> 8, info & 0xFF)
+                elif info & 0xFF in _ADDRESS and section[7] < count and sections[section[7]][2] & 2:
+                    # The symbol table may come after this section, so remember the number.
+                    used.setdefault(info >> 8, set()).add(section[7])
+
+    for number, places in used.items():
+        if number < len(symbols):
+            result.taken.add(symbols[number][0])
+            if any(re.search("vector|isr", text(names_index, sections[p][0]), re.I) for p in places):
+                result.vectors.add(symbols[number][0])
+
+    if split_names and result.linked:
+        shared = Counter(entry[2] for entries in by_section.values() for entry in entries)
+        for index, entries in by_section.items():
+            by_section[index] = [
+                (at, length, f"{label}@{sections[index][3] + at:x}" if shared[label] > 1 and bind == _LOCAL else label, bind)
+                for at, length, label, bind in entries]
 
     absolute: dict[int, list[str]] = {}
     seen: dict[str, tuple[int, int]] = {}
@@ -499,6 +563,7 @@ def parse_object(data: bytes) -> ObjectFile | None:
             parent.pushed += cold.pushed
             parent.realign += cold.realign
             parent.indirect |= cold.indirect
+            parent.repeats |= cold.repeats
             parent.register_adjust |= cold.register_adjust
             parent.stack_switch |= cold.stack_switch
             parent.jumps -= {name, parent.name}

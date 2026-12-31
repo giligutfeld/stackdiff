@@ -79,6 +79,7 @@ class Function:
     path: str = ""  # location relative to the source tree
     scope: str = ""  # the file, with enough folders to tell it from others in this build
     total: int | None = None  # user-supplied depth that replaces the analysis
+    library: str = ""  # library file this was measured from
 
     @property
     def file(self) -> str:
@@ -112,6 +113,9 @@ class Build:
     warnings: list[str]
     compilers: set[str]
     has_objects: bool
+    taken: set[str] = field(default_factory=set)  # ids of functions used by address
+    vectors: set[str] = field(default_factory=set)  # the part of them in an interrupt vector table
+    linker: object = None  # library.Linker, when libraries were given
 
     def find(self, name: str) -> list[Function]:
         """Look up a user-written name: symbol, file.c:symbol or C++ signature."""
@@ -204,6 +208,7 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
     local: dict[tuple[str, str], list[Symbol]] = {}
     warnings, compilers, pending = [], set(), []
     unmatched, stale = 0, []
+    addresses: list[tuple[str, ObjectFile]] = []
     images: dict[str, tuple[ObjectFile | None, set[str], list[Function]]] = {}
 
     def define(function: Function, unit: str, name: str, binding: str | None) -> None:
@@ -231,6 +236,8 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
             unmatched += 1
         elif obj.compiler:
             compilers.add(obj.compiler)
+        if obj:
+            addresses.append((unit_name, obj))
 
         defined = {t.rsplit(":", 1)[-1] for t, n in unit.nodes.items() if n.defined}
         leftovers = [n for n in obj.functions if not defined & {n, *obj.aliases[n]}] if obj and not obj.linked else []
@@ -261,6 +268,9 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
             elif "dynamic" in qualifier and "bounded" not in qualifier:
                 function.unknowns.add(Unknown("dynamic", label))
             elif code:
+                if code.spilled and code.pushed == function.frame + code.spilled:
+                    # GCC leaves these out for variadic functions and structs passed by value.
+                    function.frame = code.pushed
                 if code.pushed > function.frame:
                     detail = f"code moves SP by {code.pushed}, compiler reports {function.frame}"
                     function.unknowns.add(Unknown("assembly", label, detail))
@@ -291,6 +301,7 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
         obj = parse_object(path.read_bytes())
         if obj is None:
             continue
+        addresses.append((stem, obj))
         _define_leftovers(obj, list(obj.functions), [], stem, define, pending)
 
     for image, (obj, defined, orphans) in images.items():
@@ -330,6 +341,9 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                     break
             else:
                 function.edges.append(Edge(target.id, tail, site))
+
+    taken, vectors = ({f.id for unit_name, obj in addresses for name in getattr(obj, kind)
+                       for f in resolve(name, unit_name)[0]} for kind in ("taken", "vectors"))
 
     outgoing: dict[int, dict[str, list[tuple[str, str]]]] = {}
     for unit, unit_name, title, function, code, obj in pending:
@@ -380,4 +394,4 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
         )
     _shorten_paths(functions)
     _separate_files(functions)
-    return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files))
+    return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files), taken, vectors)

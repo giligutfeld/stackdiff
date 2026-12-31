@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 
 from . import StackDiffError
 from .analyze import Analysis, Depth, Finding
-from .build import load_build
 from .config import Config, Entry
+from .library import load
 
 
 @dataclass
@@ -62,6 +62,7 @@ class Report:
     warnings: list[str]
     uncovered: list[Cause] = field(default_factory=list)
     single: bool = False
+    measured: int = 0  # library functions in the totals, sized from machine code
 
     @property
     def failed(self) -> bool:
@@ -133,6 +134,8 @@ def _uncovered(base: Analysis, head: Analysis, names: list[str]) -> list[Cause]:
     before, after = {}, {}
     for frames, analysis in ((before, base), (after, head)):
         for function in analysis.build.functions.values():
+            if function.library:
+                continue
             frames[function.key] = max(function.frame, frames.get(function.key, (0,))[0]), function
     reached = head.reached(names)
     changed = [
@@ -146,8 +149,8 @@ def _uncovered(base: Analysis, head: Analysis, names: list[str]) -> list[Cause]:
 def compare(base_dir, head_dir, config: Config) -> Report:
     if not config.entries:
         raise StackDiffError("the config has no [[entry]]; run 'stackdiff roots BUILD' for candidates")
-    head = Analysis(load_build(head_dir, config.exclude), config)
-    base = Analysis(load_build(base_dir, config.exclude), config) if base_dir is not None else None
+    head = Analysis(load(head_dir, config), config)
+    base = Analysis(load(base_dir, config), config) if base_dir is not None else None
     warnings = [*head.build.warnings, *head.warnings]
     if base:
         warnings += [f"base: {w}" for w in base.build.warnings if w not in warnings]
@@ -180,5 +183,11 @@ def compare(base_dir, head_dir, config: Config) -> Report:
         if "unknown" in config.fail_on and (result.new_unknowns or (base is None and after.unknowns)):
             result.problems.append("has unknown stack usage")
         results.append(result)
-    uncovered = _uncovered(base, head, [e.name for e in config.entries]) if base else []
-    return Report(results, warnings, uncovered, base is None)
+    names = [e.name for e in config.entries]
+    uncovered = _uncovered(base, head, names) if base else []
+    keys = head.reached(names)
+    measured = sum(1 for f in head.build.functions.values() if f.library and f.key in keys)
+    if not config.libraries and any(f.unknown.kind == "external" for r in results if r.head for f in r.head.unknowns):
+        warnings.append("some library functions have no stack data; name the linked ELF or libc.a in "
+                        "'libraries' to measure them")
+    return Report(results, warnings, uncovered, base is None, measured)
