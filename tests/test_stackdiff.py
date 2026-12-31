@@ -699,7 +699,7 @@ class ObjectTests(Case):
             #define N __attribute__((noinline))
             N void my_assert(const char *text) { volatile char big[900]; big[0] = *text; for (;;) n++; }
             N void xTaskCreateStatic(fn f, const char *name, u32 depth, void *p, u32 prio, void *stack, void *tcb)
-            { n = (u32)f + *name + depth + (u32)p + prio + (u32)stack + (u32)tcb; }
+            { n = (u32)f + *name + depth * 4 + (u32)p + prio + (u32)stack + (u32)tcb; }
             N void z_impl_k_thread_create(void *thread, void *stack, u32 size, fn f) { n = (u32)f + size + (u32)thread + (u32)stack; }
             void small(void *p) { if (n == 7) my_assert("a"); for (;;) n++; }
             void large(void *p) { volatile char b[600]; if (n == 9) my_assert("b"); for (;;) b[n] = n; }

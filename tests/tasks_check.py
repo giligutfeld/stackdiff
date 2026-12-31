@@ -30,6 +30,10 @@ void *xTaskCreateStatic(fn, const char *, u32, void *, u32, u32 *, void *);
 void *osThreadNew(fn, void *, const attr_t *);
 u32 _tx_thread_create(void *, const char *, void (*)(u32), u32, void *, u32, u32, u32, u32, u32);
 void *z_impl_k_thread_create(void *, void *, u32, fn, void *, void *, void *, int, u32, long long);
+typedef struct { char *name; fn entry; int prio; u32 instances, words; u32 *stack; void *tcb; } def_t;
+void *osThreadCreate(const def_t *, void *);
+int start_bytes(const char *, u32, int, fn, void *);
+int start_app(fn, u32);
 extern volatile u32 sink; u32 work(u32);
 """
 # Each creator uses everything it is given, as a real one does.
@@ -38,7 +42,7 @@ volatile u32 sink;
 #define N __attribute__((noinline))
 N u32 work(u32 x) { return sink += x; }
 N int xTaskCreate(fn f, const char *n, u16 d, void *p, u32 q, void **h)
-{ sink = (u32)f; sink = *n; sink = d; sink = (u32)p; sink = q; if (h) *h = (void *)sink; work(d); return sink; }
+{ sink = (u32)f; sink = *n; sink = d * sizeof(u32); sink = (u32)p; sink = q; if (h) *h = (void *)sink; work(d); return sink; }
 N void *xTaskCreateStatic(fn f, const char *n, u32 d, void *p, u32 q, u32 *s, void *t)
 { for (u32 i = 0; i < d; i++) s[i] = 0xa5a5a5a5; sink = (u32)f; sink = *n; sink = (u32)p; sink = q; work(d); return t; }
 N void *osThreadNew(fn f, void *p, const attr_t *a)
@@ -47,35 +51,62 @@ N u32 _tx_thread_create(void *t, const char *n, void (*f)(u32), u32 i, void *s, 
 { sink = (u32)t; sink = *n; sink = (u32)f; sink = i; sink = (u32)s; sink = z; sink = p; sink = q; sink = l; sink = a; return work(z); }
 N void *z_impl_k_thread_create(void *t, void *s, u32 z, fn f, void *a, void *b, void *c, int p, u32 o, long long d)
 { sink = (u32)s; sink = z; sink = (u32)f; sink = (u32)a; sink = (u32)b; sink = (u32)c; sink = p; sink = o; sink = d; work(z); return t; }
+/* What projects put around them; stackdiff knows none of these. The first is what STM32CubeMX used for years. */
+N void *osThreadCreate(const def_t *t, void *p)
+{ void *h = 0; if (t->stack && t->tcb) return xTaskCreateStatic(t->entry, t->name, t->words, p, t->prio + 3, t->stack, t->tcb);
+  if (xTaskCreate(t->entry, t->name, t->words, p, t->prio + 3, &h) != 1) return 0; return h; }
+N int start_bytes(const char *n, u32 bytes, int q, fn f, void *p)
+{ void *h; if (!f) return -1; int r = xTaskCreate(f, n, bytes / sizeof(u32), p, q, &h); work(bytes); return r; }
+N int start_app(fn f, u32 bytes) { if (work(3) == 9) return 1; return start_bytes("app", bytes, 5, f, 0) + work(4); }
 """
-APIS = ("xTaskCreate", "xTaskCreateStatic", "osThreadNew", "tx", "k", "K_THREAD_DEFINE")
+APIS = ("xTaskCreate", "xTaskCreateStatic", "osThreadNew", "tx", "k", "K_THREAD_DEFINE", "osThreadCreate", "start_bytes", "start_app")
 
 
-def program(rng: random.Random) -> tuple[str, dict[str, int]]:
+def program(rng: random.Random) -> tuple[str, dict[str, int | None]]:
+    """A program and the smallest stack of each task, None when one of them is not a constant."""
     parts, calls, sizes = [HEADER], [], {}
     common = 4 * rng.randrange(64, 1024)
     for number in range(rng.randrange(1, 9)):
         name, api = f"task_{number}", rng.choice(APIS)
         size = common if rng.random() < 0.3 else 8 * rng.randrange(32, 2048)
         sizes[name] = size
-        prio, params = rng.randrange(1, 32), rng.choice(("0", f"&buffer_{number}", str(rng.randrange(1, 99))))
+        prio, params = rng.randrange(1, 32), rng.choice(("0", f"&buffer_{number}", str(rng.randrange(1, 99)), str(4 * rng.randrange(64, 1024))))
         parts.append(f"static {'u32' if api == 'tx' else 'void *'} seen_{number}; static u32 buffer_{number}[{size // 4}], block_{number}[40];\n"
                      f"void {name}({'u32' if api == 'tx' else 'void *'} p) {{ seen_{number} = p; for (;;) work({number}); }}")
         if api == "K_THREAD_DEFINE":
             parts.append(f'__attribute__((used)) const struct static_thread _k_thread_data_{name} = '
                          f'{{block_{number}, buffer_{number}, {size}, {name}, 0, 0, 0, {prio}, 0, "{name}"}};')
             continue
-        if api == "osThreadNew":
-            where = "static " if rng.random() < 0.8 else ""
-            parts.append(f'{where}const attr_t attr_{number} = {{.name = "{name}", .size = {size}, .prio = {prio}}};')
-        calls.append({
+        local = ""
+        if api in ("osThreadNew", "osThreadCreate"):
+            stack = rng.choice(("0, 0", f"buffer_{number}, block_{number}"))
+            define = f'{rng.choice(("static ", ""))}const ' + (
+                f'attr_t attr_{number} = {{.name = "{name}", .size = {size}, .prio = {prio}}};' if api == "osThreadNew" else
+                f'def_t attr_{number} = {{"{name}", {name}, {prio}, 0, {size // 4}, {stack}}};')
+            if rng.random() < 0.5:
+                local = define + " "
+            else:
+                parts.append(define)
+        create = {
             "xTaskCreate": f'xTaskCreate({name}, "{name}", {size // 4}, (void *){params}, {prio}, 0);',
             "xTaskCreateStatic": f'sink = (u32)xTaskCreateStatic({name}, "{name}", {size // 4}, (void *){params}, {prio}, '
                                  f'buffer_{number}, block_{number});',
             "osThreadNew": f"osThreadNew({name}, (void *){params}, &attr_{number});",
+            "osThreadCreate": f"osThreadCreate(&attr_{number}, (void *){params});",
+            "start_bytes": f'start_bytes("{name}", {size}, {prio}, {name}, (void *){params});',
+            "start_app": f"start_app({name}, {size});",
             "tx": f'_tx_thread_create(block_{number}, "{name}", {name}, {number}, buffer_{number}, {size}, {prio}, {prio}, 0, 1);',
             "k": f"z_impl_k_thread_create(block_{number}, buffer_{number}, {size}, {name}, (void *){params}, 0, 0, {prio}, 0, {prio});",
-        }[api])
+        }[api]
+        calls.append(f"{{ {local}{create} }}" if local else create)
+        # Some tasks are created again elsewhere, with another size or one that only the running program knows.
+        if not api.startswith("os") and rng.random() < 0.25:
+            other = 8 * rng.randrange(32, 2048)
+            unit = 4 if api.startswith("x") else 1
+            known = rng.random() < 0.5
+            before, _, after = create.partition(f", {size // unit}")
+            calls.append(f"{before}, {other // unit if known else 'work(8)'}{after}")
+            sizes[name] = min(size, other) if known else None
     body = []
     while calls and rng.random() < 0.5:  # tasks to choose from: compilers let their calls share an end
         count = rng.randrange(2, 7)
@@ -110,12 +141,13 @@ def main() -> int:
                 found = parse_object(image.read_bytes(), split_names=True).tasks
                 for name, size in sizes.items():
                     task = found.get(name)
-                    result = "not found" if task is None or task.size is None else "right" if task.size == size else "WRONG"
+                    given = task and task.size
+                    result = "WRONG" if given and given != size else "right" if given else "unknown" if size is None else "not found"
                     counts[level, result] += 1
                     if result == "WRONG":
                         print(f"seed {number} {cpu} {level}: {name} is {size}, found {task}")
     for level in LEVELS:
-        print(f"{level:10}" + "".join(f"  {result} {counts[level, result]:5}" for result in ("right", "not found", "WRONG")))
+        print(f"{level:10}" + "".join(f"  {result} {counts[level, result]:5}" for result in ("right", "unknown", "not found", "WRONG")))
     return int(any(result == "WRONG" for _, result in counts))
 
 

@@ -8,8 +8,13 @@ import re
 from bisect import bisect_right
 from dataclasses import dataclass
 
+from .flow import ARGUMENTS
+
 _ATTRIBUTES = -1  # the third argument points to an osThreadAttr_t
 _LIMIT = 0x1000000  # no stack is this large; addresses are
+_SIZE = 20  # where the size is in an osThreadAttr_t
+_WRAPPERS = 4  # functions to go up through
+_PATHS = 32  # compilers let calls with different arguments share one instruction
 _CLONE = re.compile(r"\.(constprop|isra)\..*$")
 _SURE = 256  # smallest size to believe when arguments were moved: more than any priority
 
@@ -47,7 +52,7 @@ _STACK_SIZE = re.compile(r"^_*(min_)?stack_size_*$", re.I)  # linker script symb
 
 @dataclass
 class Task:
-    size: int | None  # smallest seen, None when it is not a constant
+    size: int | None  # the smallest, None when one of them is not a constant
     source: str
     creator: Creator
 
@@ -56,11 +61,50 @@ def creates_tasks(name: str) -> bool:
     return _CLONE.sub("", name) in _CREATORS
 
 
-def find_tasks(sites: list[tuple[str, dict[int, int]]], symbols: list, named: dict[int, list[str]], read) -> dict[str, Task]:
+def _calls(image, creations: list, named: dict[int, list[str]]) -> list[tuple[str, int, list, list]]:
+    """The calls that create tasks: name and address of the creator, its arguments, and the size behind each that is a pointer.
+
+    A call reached in several ways is there once for each. One in a function that passes on what it
+    gets is followed to the callers of that function.
+    """
+    found, walks, done = [], {}, set()
+
+    def states(function: int, pos: int):
+        if function not in walks:
+            walks[function] = image.walk(function, _PATHS, trusting=True)
+        return ((walks[function], state) for state in walks[function].at(pos))
+
+    def follow(name: str, target: int, function: int, values: list, seen: tuple) -> None:
+        if (step := (target, function, *values)) in done:
+            return
+        done.add(step)
+        creator = _CREATORS[_CLONE.sub("", name)]
+        wanted = values if name not in _CREATORS else [
+            values[creator.entry] if isinstance(creator.entry, int) else None,
+            values[creator.size if creator.size != _ATTRIBUTES else ARGUMENTS + 2]]
+        passed_on = any(isinstance(value, tuple) for value in wanted) and len(seen) < _WRAPPERS and function not in seen
+        if not passed_on or not image.closed(function):
+            values_here = [value if isinstance(value, int) else None for value in values]
+            found.append((name, target, values_here[:ARGUMENTS], values_here[ARGUMENTS:]))
+        if passed_on:
+            for caller, pos in image.callers.get(function, ()):
+                for walk, state in states(caller, pos):
+                    follow(name, target, caller, [walk.passed(state, value) for value in values], (*seen, function))
+
+    for name, target, function, pos in creations:
+        if any(creates_tasks(label) for label in named.get(function | 1, ())):
+            continue  # one creator that uses another
+        pointers = _CREATORS[_CLONE.sub("", name)].size == _ATTRIBUTES
+        for walk, state in states(function, pos):
+            arguments = [walk.argument(state, n) for n in range(ARGUMENTS)]
+            follow(name, target, function, arguments + [walk.member(state, a, _SIZE) if pointers else None for a in arguments], ())
+    return found
+
+
+def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]], read) -> dict[str, Task]:
     """Tasks by function name.
 
-    sites: calls that create tasks, with the constants known there: registers under their number,
-    stack arguments under 16 + offset. A call reached in several ways is there once for each.
+    creations: calls that create tasks, as name, address, and the function and position they are in.
     read: returns a word of the image, or None.
     """
     tasks: dict[str, Task] = {}
@@ -69,11 +113,11 @@ def find_tasks(sites: list[tuple[str, dict[int, int]]], symbols: list, named: di
         size = size if size and size < _LIMIT else None
         for name in names:
             old = tasks.get(name)
-            if old is None or old.size is None or (size and size < old.size):
-                tasks[name] = Task(size or (old.size if old else None), source, creator)
+            if not old or old.size and not (size and size >= old.size):
+                tasks[name] = Task(size, source, creator)
 
-    def attribute(address: int | None) -> int | None:
-        return read(address + 20) if address else None
+    def attribute(address: int | None, seen: int | None) -> int | None:
+        return seen if seen is not None or not address else read(address + _SIZE)
 
     objects = sorted((address, address + size) for _, address, size, info, _ in symbols if info & 0xF == 1 and address and size)
 
@@ -82,42 +126,46 @@ def find_tasks(sites: list[tuple[str, dict[int, int]]], symbols: list, named: di
         after = bisect_right(objects, (address, _LIMIT << 8))
         return max((end - address for _, end in objects[max(after - 8, 0) : after]), default=0)
 
-    def is_text(address: int) -> bool:
-        return (word := read(address)) is not None and all(
-            chr(byte).isprintable() and byte < 128 for byte in word.to_bytes(4, "little").split(b"\0")[0] or b"\0")
-
-    moved: dict[str, list] = {}  # calls of copies that the optimiser made
-    for name, values in sites:
-        arguments = [values.get(n if n < 4 else 4 * n) for n in range(10)]
+    calls = _calls(image, creations, named)
+    owners = {}  # tasks by the memory that they were created with
+    for name, _, arguments, _ in calls:
+        if name in _CREATORS and isinstance(entry := _CREATORS[name].entry, int) and arguments[entry] in named:
+            owners |= {(name, n, value): arguments[entry] for n, value in enumerate(arguments) if value and room(value)}
+    moved: dict[int, list] = {}  # calls of copies that the optimiser made
+    for name, target, arguments, members in calls:
         source = _CLONE.sub("", name)
         creator = _CREATORS[source]
         if source != name:
-            entries = [n for n, value in enumerate(arguments) if value in named]
-            if len(entries) == 1 and not isinstance(creator.entry, str):
-                moved.setdefault(name, []).append((source, creator, entries[0], arguments))
+            entries = [] if isinstance(creator.entry, str) else [n for n in range(creator.entry + 1) if arguments[n] in named]
+            if len(entries) == 1:
+                moved.setdefault(target, []).append((source, creator, entries[0], arguments, members))
         elif isinstance(creator.entry, str):
             add([creator.entry], arguments[creator.size], source, creator)
         else:
-            size = attribute(arguments[2]) if creator.size == _ATTRIBUTES else arguments[creator.size]
-            add(named.get(arguments[creator.entry], []), size and size * creator.unit, source, creator)
+            size = attribute(arguments[2], members[2]) if creator.size == _ATTRIBUTES else arguments[creator.size]
+            tasks_here = {arguments[creator.entry]} if arguments[creator.entry] else {
+                owners.get((name, n, value)) for n, value in enumerate(arguments)}
+            for task in tasks_here:
+                add(named.get(task, []), size and size * creator.unit, source, creator)
 
-    for calls in moved.values():
-        # Arguments that never change are gone from a copy, so the others are elsewhere. What is where
-        # the size should be is the size only if it looks like one, and not like an address, in every call.
-        found = []
-        for _, creator, entry, arguments in calls:
-            if creator.size == _ATTRIBUTES:
-                places = [arguments[n] for n in (entry + 1, entry + 2)]
-                sizes = [attribute(place) if room(place) >= 24 else 0 for place in places if place is not None]
-            else:
-                place = entry + creator.size - creator.entry
-                sizes = [arguments[place]] if place >= 0 else [0]
-                sizes = [0 if size and (room(size) or is_text(size)) else size for size in sizes]
-            sizes = [size * creator.unit for size in sizes if size is not None]
-            found.append((next((s for s in sizes if _SURE <= s < _LIMIT and s % 4 == 0), None), bool(sizes)))
-        sure = all(size or not known for size, known in found)
-        for (source, creator, entry, arguments), (size, _) in zip(calls, found):
-            add(named[arguments[entry]], size if sure else None, source, creator)
+    for target, calls in moved.items():
+        # Arguments that never change are gone from a copy, so the others are elsewhere. One of them is the
+        # size if it looks like one in every call where it is known, and not like an address.
+        creator = calls[0][1]
+        if creator.size == _ATTRIBUTES:
+            columns = [[size if size is not None or not place else read(place + _SIZE) if room(place) >= 24 else 0
+                        for place, size in ((args[entry + n], members[entry + n]) for _, _, entry, args, members in calls)]
+                       for n in (1, 2)]
+        elif creator.unit > 1:  # the copy itself shows which one is a number of words
+            columns = [[args[n] and args[n] * creator.unit for *_, args, _ in calls]
+                       for n in range(ARGUMENTS) if image.multiplied(target, n)]
+        else:
+            columns = [[size and (0 if room(size) else size)
+                        for size in (args[max(entry + creator.size - creator.entry, 0)] for _, _, entry, args, _ in calls)]]
+        columns = [c for c in columns if any(c) and all(s is None or _SURE <= s < _LIMIT and s % 4 == 0 for s in c)]
+        sizes = columns[0] if len(columns) == 1 else [None] * len(calls)
+        for (source, creator, entry, arguments, _), size in zip(calls, sizes):
+            add(named[arguments[entry]], size, source, creator)
 
     for label, address, _, info, _ in symbols:
         if info & 0xF == 1 and _ZEPHYR_STATIC.match(label):
