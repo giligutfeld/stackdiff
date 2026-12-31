@@ -91,7 +91,7 @@ jobs:
         with: { path: base, ref: "${{ github.event.pull_request.base.sha }}" }
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
       - run: make -C base && make -C head     # with the two flags above
-      - uses: OWNER/stackdiff@main            # wherever you publish this repository
+      - uses: giligutfeld/stackdiff@main
         with:
           base: base/build
           head: head/build
