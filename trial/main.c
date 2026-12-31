@@ -1,7 +1,7 @@
 #include <stdint.h>
 volatile uint8_t sink;
 __attribute__((noinline)) static void encode(uint8_t v) {
-    volatile uint8_t buf[128];
+    volatile uint8_t buf[400];
     for (unsigned i = 0; i < sizeof buf; i++) buf[i] = v;
     sink = buf[v & 63];
 }
