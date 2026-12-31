@@ -75,7 +75,8 @@ def apply_assumptions(build: Build, config: Config, older: bool = False) -> tupl
             if fact.calls is not None and (not pattern or any(u.kind == "indirect" for u in function.unknowns)):
                 function.unknowns = {u for u in function.unknowns if u.kind != "indirect"}
                 for callee in fact.calls:
-                    targets = build.find(callee) or (build.match(callee) if "*" in callee else [])
+                    targets = build.find(callee) or (
+                        [f for f in build.match(callee) if f is not function] if "*" in callee else [])
                     if not targets and not older:
                         function.unknowns.add(Unknown("indirect", function.label, f"'{callee}' from the config is not in this build"))
                         missing[callee] = name
@@ -310,6 +311,9 @@ class Analysis:
         return {self.build.functions[i].key for i in seen}
 
     def roots(self) -> list[Function]:
+        """Functions nobody calls, without weak ones that another definition replaces."""
         called = {e.target for f in self.build.functions.values() for e in f.edges if e.target != f.id}
-        return [f for f in self.build.functions.values()
-                if f.id not in called and not f.library and not f.id.startswith("external::")]
+        replaced = {s.function.id for symbols in self.build.symbols.values() if any(s.binding == "global" for s in symbols)
+                    for s in symbols if s.binding == "weak"}
+        return [f for f in self.build.functions.values() if f.id not in called and f.id not in replaced
+                and not f.library and not f.id.startswith("external::")]

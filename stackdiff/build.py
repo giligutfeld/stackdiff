@@ -114,7 +114,9 @@ class Build:
     compilers: set[str]
     has_objects: bool
     taken: set[str] = field(default_factory=set)  # ids of functions used by address
+    passed: set[str] = field(default_factory=set)  # ... in code, not only in tables
     vectors: set[str] = field(default_factory=set)  # the part of them in an interrupt vector table
+    endless: set[str] = field(default_factory=set)  # ids of functions that never return
     linker: object = None  # library.Linker, when libraries were given
 
     def find(self, name: str) -> list[Function]:
@@ -305,10 +307,15 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
         else:
             _define_leftovers(obj, leftovers, orphans, unit_name, define, pending)
 
-    for stem, path in object_files.items():
-        obj = parse_object(path.read_bytes())
-        if obj is None:
+    others = [(stem, obj) for stem, path in object_files.items() if (obj := parse_object(path.read_bytes()))]
+    # Kbuild-style makefiles leave partial links (ld -r) behind: copies of objects that are counted already.
+    others.sort(key=lambda o: (len(o[1].functions), o[0].endswith("built-in"), o[0]))
+    known = {(n, c.binding, c.pushed) for _, obj in addresses for n, c in obj.functions.items()}
+    for stem, obj in others:
+        contents = {(n, c.binding, c.pushed) for n, c in obj.functions.items()}
+        if contents and contents <= known:
             continue
+        known |= contents
         addresses.append((stem, obj))
         _define_leftovers(obj, list(obj.functions), [], stem, define, pending)
 
@@ -350,10 +357,11 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
             else:
                 function.edges.append(Edge(target.id, tail, site))
 
-    taken, vectors = ({f.id for unit_name, obj in addresses for name in getattr(obj, kind)
-                       for f in resolve(name, unit_name)[0]} for kind in ("taken", "vectors"))
+    taken, passed, vectors = ({f.id for unit_name, obj in addresses for name in getattr(obj, kind)
+                       for f in resolve(name, unit_name)[0]} for kind in ("taken", "passed", "vectors"))
 
     outgoing: dict[int, dict[str, list[tuple[str, str]]]] = {}
+    endless = {function.id for *_, function, code, _ in pending if code and code.endless}
     for unit, unit_name, title, function, code, obj in pending:
         listed, compiler_indirect = set(), False
 
@@ -404,4 +412,4 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
         )
     _shorten_paths(functions)
     _separate_files(functions)
-    return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files), taken, vectors)
+    return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files), taken, passed, vectors, endless)

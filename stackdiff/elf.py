@@ -36,9 +36,15 @@ class Code:
     stray_jump: bool = False  # branches into the middle of other code
     open_end: bool = False  # execution can run past the end
     ends_in_call: bool = False  # ... if this last call returns
+    returns: bool = False
     falls_into: str = ""  # symbol that follows an open end
     calls: set[str] = field(default_factory=set)
     jumps: set[str] = field(default_factory=set)
+
+    @property
+    def endless(self) -> bool:
+        """Whether it never returns, like most RTOS tasks."""
+        return not (self.returns or self.jumps or self.open_end)
 
     @property
     def runs_on(self) -> bool:
@@ -54,6 +60,7 @@ class ObjectFile:
     functions: dict[str, Code] = field(default_factory=dict)
     aliases: dict[str, list[str]] = field(default_factory=dict)
     taken: set[str] = field(default_factory=set)  # symbols used by address instead of called
+    passed: set[str] = field(default_factory=set)  # those used in code, not only in tables
     vectors: set[str] = field(default_factory=set)  # those used in a section named like a vector table
     compiler: str = ""
     linked: bool = False
@@ -135,25 +142,25 @@ class _Registers:
             kind.add(register)
 
 
-def _frame_pointer(instructions: list) -> int | None:
-    """Position from which r7 only ever holds an SP already in use, or something above it."""
-    established = None
+def _saved_sp(instructions: list) -> dict[int, int]:
+    """Registers that from some position on only hold an SP already in use, or something above it."""
+    established: dict[int, int] = {}
+    other = set()
     for pos, h1, h2 in instructions:
-        if 7 not in _written(h1, h2):
-            continue
-        if h2 is None:
-            copies = h1 & 0xFF00 == 0xAF00 or h1 == 0x466F  # add r7, sp, #n; mov r7, sp
-            keeps = h1 & 0xFF00 in (0x3700, 0xBC00, 0xBD00)  # adds r7, #n; pop
-        else:
-            adds = h1 & 0xFBE0 in (0xF100, 0xF200) and h2 & 0x8F00 == 0x0700 and (
-                h1 & 0xFBE0 == 0xF200 or not _expand_imm(_imm12(h1, h2)) >> 31)
-            copies = adds and h1 & 0xF == 13
-            keeps = adds and h1 & 0xF == 7 or h1 == 0xE8BD or (h1, h2) == (0xF85D, 0x7B04)
-        if copies and established is None:
-            established = pos
-        elif not copies and not keeps and established is not None:
-            return None
-    return established
+        for register in _written(h1, h2) & set(range(4, 12)) - other:
+            if h2 is None:
+                copies = h1 & 0xFF00 == 0xA800 | register << 8 or h1 & 0xFF7F == 0x4668 | register & 7 and h1 >> 4 & 8 == register & 8
+                keeps = h1 & 0xFF00 == 0x3000 | register << 8 or h1 & 0xFE00 == 0xBC00  # adds rN, #n; pop
+            else:
+                adds = h1 & 0xFBE0 in (0xF100, 0xF200) and h2 & 0x8F00 == register << 8 and (
+                    h1 & 0xFBE0 == 0xF200 or not _expand_imm(_imm12(h1, h2)) >> 31)
+                copies = adds and h1 & 0xF == 13
+                keeps = adds and h1 & 0xF == register or h1 == 0xE8BD or (h1, h2) == (0xF85D, register << 12 | 0xB04)
+            if copies:
+                established.setdefault(register, pos)
+            elif register in established and not keeps:
+                other.add(register)
+    return {register: pos for register, pos in established.items() if register not in other}
 
 
 def _written(h1: int, h2: int | None) -> set[int]:
@@ -324,7 +331,7 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
         pos += 2 if h2 is None else 4
 
     known, open_end, conditional = _Registers(), True, 0
-    frame_pointer = _frame_pointer(instructions)
+    saved = _saved_sp(instructions)
 
     def grow(amount: int, spill: bool = False) -> None:
         if spill and not code.pushed and amount <= 16:
@@ -341,7 +348,7 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
     def reload(source: int, at: int) -> None:
         if source in known.aligned:  # interrupt handlers round SP down on entry
             code.realign += 4
-        elif not (source == 7 and frame_pointer is not None and at > frame_pointer) and not (code.realign and source in known.popped):
+        elif at <= saved.get(source, at) and not (code.realign and source in known.popped):
             code.register_adjust = True
 
     for pos, h1, h2 in instructions:
@@ -406,7 +413,9 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
             elif h1 == 0xF3EF and h2 & 0xF07F == 0x8009:
                 code.stack_switch = True
         known.step(data, pos, h1, h2)
-        ends = _ends_flow(h1, h2) and not conditional
+        leaves = _ends_flow(h1, h2)
+        code.returns |= leaves and pos not in targets and h1 & 0xFF00 not in (0xDE00, 0xBE00) and not _table_jump(h1, h2)
+        ends = leaves and not conditional
         if h1 not in (0xBF00, 0x46C0) and (h1, h2) != (0xF3AF, 0x8000):  # padding
             open_end = not ends
             code.ends_in_call = h1 & 0xFF87 == 0x4780 if h2 is None else (
@@ -485,6 +494,8 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
     for number, places in used.items():
         if number < len(symbols):
             result.taken.add(symbols[number][0])
+            if any(sections[p][2] & 4 for p in places):
+                result.passed.add(symbols[number][0])
             if any(re.search("vector|isr", text(names_index, sections[p][0]), re.I) for p in places):
                 result.vectors.add(symbols[number][0])
 

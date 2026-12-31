@@ -1,9 +1,11 @@
 """A first stackdiff.toml, written from an existing build."""
 
+import hashlib
 import json
 import re
 from collections import Counter
 from pathlib import Path
+from textwrap import shorten
 
 from . import StackDiffError
 from .analyze import Analysis, Finding
@@ -12,15 +14,18 @@ from .config import Assumption, Config
 from .library import load
 from .newlib import ASSERT
 
-_ENTRIES = 40
 _UNKNOWNS = 25
-_SITES = 12  # pointer calls one answer can sensibly cover
+_SITES = 40  # pointer calls one answer can sensibly cover
+_CALLERS = 3  # how many make a function that never returns look like a failure handler
+_FAILURE = re.compile(r"assert|panic|fatal|^abort|error_?handler", re.I)
 _INTERRUPT = re.compile(r"(?:Handler|_IRQ|_isr|_ISR)$|^isr_|^ISR_")
-_GROUPS = (
-    "# --- The main stack",
-    "# --- Interrupt handlers",
-    "# --- Used by address: tasks and callbacks",
-    "# --- Used by nothing here: called from assembly, or unused",
+_GROUPS = (  # title and how many to list
+    ("The main stack", 1),
+    ("Tasks: address used in code, never return", 40),
+    ("Interrupt handlers", 15),
+    ("Address used in code: callbacks, and tasks that can return", 15),
+    ("Address used only in tables: mostly callbacks", 5),
+    ("Used by nothing here: called from assembly, or unused", 10),
 )
 _ANSWER = {
     "recursion": "recursion = ?   # most times it can be on the stack at once",
@@ -36,25 +41,26 @@ def _quoted(text: str) -> str:
 
 
 def _linked_images(root: Path) -> list[Path]:
-    found = []
+    found = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         with path.open("rb") as file:
             start = file.read(20)
         if start[:6] == b"\x7fELF\x01\x01" and start[16:20] == b"\x02\x00\x28\x00":
-            found.append(path)
-    return found
+            found.setdefault(hashlib.sha256(path.read_bytes()).digest(), path)
+    return list(found.values())
 
 
 def _name(analysis: Analysis, function: Function) -> str:
     try:
-        analysis.build.find(function.label)
-        return function.label
+        if any(f is function for f in analysis.build.find(function.label)):
+            return function.label
     except StackDiffError:
-        return f"{function.scope or function.file}:{function.base_name}"
+        pass
+    return f"{function.scope or function.file}:{function.base_name}"
 
 
 def _merged(blocked: dict) -> dict[tuple[str, str], tuple[Function | None, str, int]]:
-    """Ask once about pointers whose calls were inlined into several functions of a file."""
+    """Ask once about the pointers of a file when several of its functions call through them."""
     callers: dict[str, list[tuple[str, str]]] = {}
     for (kind, name), (finding, _) in blocked.items():
         if kind == "indirect" and finding.function:
@@ -62,14 +68,26 @@ def _merged(blocked: dict) -> dict[tuple[str, str], tuple[Function | None, str, 
     result = {key: (finding.function, finding.unknown.detail, len(roots)) for key, (finding, roots) in blocked.items()}
     for file, keys in callers.items():
         sites = Counter(site for key in keys for site in blocked[key][0].sites)
-        if max(sites.values()) > 1 and len(sites) <= _SITES:
+        if (max(sites.values()) > 1 or len(keys) > 2) and len(sites) <= _SITES:
             places = sorted({re.sub(r"^.*[/\\]|:\d+$", "", site) for site in sites})
             places = ", ".join(places[:3]) + (f" and {len(places) - 3} more" if len(places) > 3 else "")
             affected = set().union(*(blocked[key][1] for key in keys))
             for key in keys:
                 del result[key]
-            result["indirect", f"{file}:*"] = None, f"at {places}, inlined into {len(keys)} functions", len(affected)
+            result["indirect", f"{file}:*"] = None, f"at {places}, in {len(keys)} functions", len(affected)
     return result
+
+
+def _failures(analysis: Analysis) -> list[tuple[int, Function]]:
+    """Functions that look like they end the program, with how many functions call them."""
+    build = analysis.build
+    callers = Counter(e.target for f in build.functions.values() for e in f.edges if e.target != f.id)
+    found = [(callers[f.id], f) for f in build.functions.values()
+             if callers[f.id] >= _CALLERS and f.total is None and analysis.best[f.id][0]
+             and (f.id in build.endless or _FAILURE.search(f.name))]
+    names = {f.id for _, f in found}
+    found = [(count, f) for count, f in found if not any(e.target in names - {f.id} for e in f.edges)]
+    return sorted(found, key=lambda c: (-c[0], c[1].label))[:5]
 
 
 def starter(root: str, libraries: list[str]) -> tuple[str, str]:
@@ -82,19 +100,23 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
         config.assume[ASSERT] = Assumption(stack=0)
     analysis = Analysis(build, config)
     linker = analysis.build.linker
-    roots = [f for f in analysis.roots()
-             if len(images) != 1 or f.name in linker.exported or f.name in linker.private]
+    roots = analysis.roots()
+    if linker and any(obj.linked for sources in linker.exported.values() for _, obj, _ in sources):
+        roots = [f for f in roots if f.name in linker.exported or f.name in linker.private] or roots
     if not roots:
         raise StackDiffError("found no function that nothing calls; list the entry points by hand")
 
     def group(function: Function) -> int:
         if function.name == "main":
             return 0
-        if function.id in analysis.build.vectors or _INTERRUPT.search(function.name):
-            return 1
-        return 2 if function.id in analysis.build.taken else 3
+        if function.id in build.vectors or not build.vectors and _INTERRUPT.search(function.name):
+            return 2
+        if function.id in build.passed:
+            return 1 if function.id in build.endless else 3
+        return 4 if function.id in build.taken else 5
 
     roots.sort(key=lambda f: (group(f), -analysis.best[f.id][0], f.label))
+    sizes = Counter(map(group, roots))
     lines = ["# Written by 'stackdiff init'. Every value here is a starting point to review.", ""]
     if libraries:
         lines += ["# Library functions are measured from these. Relative paths start at each build directory.",
@@ -115,24 +137,33 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     lines += ["# Functions that nothing calls directly. Keep main, tasks and interrupt handlers, delete the rest,",
               "# and set each budget to the size of the stack it runs on.", ""]
     blocked: dict[tuple[str, str], tuple[Finding, set[int]]] = {}
-    complete, previous = 0, None
+    complete, previous, listed = 0, None, 0
     for number, function in enumerate(roots):
         findings = analysis.unknowns([function.id])
         complete += not findings
         for finding in findings:
             blocked.setdefault((finding.unknown.kind, finding.unknown.function), (finding, set()))[1].add(number)
-        if number >= _ENTRIES:
-            continue
         if group(function) != previous:
-            previous = group(function)
-            lines += [_GROUPS[previous], ""]
+            previous, listed = group(function), 0
+            lines += [f"# --- {_GROUPS[previous][0]}", ""]
+        listed += 1
+        if listed > _GROUPS[previous][1]:
+            if listed == sizes[previous]:
+                lines += [f"# {listed - _GROUPS[previous][1]} more that need less are listed by 'stackdiff roots'.", ""]
+            continue
         lines += ["[[entry]]", f"name = {_quoted(_name(analysis, function))}",
                   f"# budget = ?     # now {analysis.best[function.id][0]}{' + ?' if findings else ''}"]
-        if previous == 1:
+        if previous == 2:
             lines.append("# overhead = 36  # exception frame if this stack is the one interrupted; 108 with FPU state")
         lines.append("")
-    if len(roots) > _ENTRIES:
-        lines += [f"# {len(roots) - _ENTRIES} more are listed by 'stackdiff roots'.", ""]
+
+    if failures := _failures(analysis):
+        lines += ["# --- Possible failure handlers. If one only reports an error and stops, stack = 0 leaves it out",
+                  "# of every total.", ""]
+    for count, function in failures:
+        findings = analysis.unknowns([function.id])
+        lines += [f"# {count} callers, now {analysis.best[function.id][0]}{' + ?' if findings else ''}",
+                  f"# [assume.{_quoted(_name(analysis, function))}]", "# stack = 0", ""]
 
     ranked: dict[str, list[tuple[int, str, str, str]]] = {}
     for (kind, name), (place, detail, count) in sorted(_merged(blocked).items(), key=lambda b: (-b[1][2], b[0])):
@@ -148,7 +179,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
                   "# Uncomment what you know and replace every ?, most useful first. One answer can cover",
                   '# several functions: [assume."driver.c:*"] or [assume."spi_*"].', ""]
     for table, answers in list(ranked.items())[:_UNKNOWNS]:
-        lines += [f"# {count} affected: {kind}{about}"[:118] for count, kind, about, _ in answers]
+        lines += [shorten(f"# {count} affected: {kind}{about}", 118, placeholder=" …") for count, kind, about, _ in answers]
         lines += [f"# [assume.{_quoted(table)}]",
                   *dict.fromkeys(f"# {answer}" for *_, answer in answers), ""]
     if len(ranked) > _UNKNOWNS:

@@ -320,6 +320,36 @@ class InputTests(Case):
 
 @unittest.skipUnless(shutil.which("arm-none-eabi-gcc"), "needs arm-none-eabi-gcc")
 class ObjectTests(Case):
+    def test_restoring_a_saved_sp_is_not_an_unknown(self):
+        head = self.compile("h", a='void f(void) { __asm__ volatile ("mov r8, sp\\n push {r0-r3}\\n mov sp, r8" ::: "r8"); }'
+                            'void g(int x) { __asm__ volatile ("mov r8, sp\\n mov r8, %0\\n mov sp, r8" :: "r" (x) : "r8"); }')
+        found = {f.name: {u.detail for u in f.unknowns} for f in load_build(head).functions.values()}
+        self.assertNotIn("SP set from a register", found["f"])
+        self.assertIn("SP set from a register", found["g"])
+
+    def test_partial_links_are_not_counted_twice(self):
+        head = self.compile("h", a="void b(void); void a(void) { b(); } static __attribute__((used)) void s(void) {}",
+                            b="void b(void) {}")
+        subprocess.run(["arm-none-eabi-ld", "-r", "a.o", "b.o", "-o", "built-in.o"], cwd=head, check=True)
+        build = load_build(head)
+        self.assertEqual((sorted(f.name for f in build.functions.values()), build.warnings), (["a", "b", "s"], []))
+
+    def test_init_points_out_failure_handlers(self):
+        head = self.compile("h", a="__attribute__((noinline)) void die(void) { volatile char t[16]; for (;;) t[0] = 1; }"
+                            "void a(void) { die(); } void b(void) { die(); } void c(void) { die(); }")
+        text, _ = starter(str(head), [])
+        self.assertIn('# 3 callers, now 16\n# [assume."die"]\n# stack = 0', text)
+
+    def test_init_with_handlers_that_share_a_name(self):
+        head = self.compile("h", a="void __attribute__((weak)) Tick_Handler(void) {} void __attribute__((weak)) Bus_Handler(void) {}",
+                            b="void Tick_Handler(void) {}", c="static __attribute__((used)) void Bus_Handler(void) {}",
+                            d="void go(void (*)(void)); static void cb(void) {} static void task(void) {}"
+                              "extern volatile int x; static void loop(void) { for (;;) x++; }"
+                              "void (*const table[])(void) = {cb}; void start(void) { go(task); go(loop); }")
+        text, _ = starter(str(head), [])
+        names = [e.name for e in parse_config(text.replace("budget = ?", "budget = 1")).entries]
+        self.assertEqual(names, ["loop", "Bus_Handler", "c.c:Bus_Handler", "Tick_Handler", "task", "cb", "start"])
+
     def compile(self, name: str, cpu: str = "cortex-m4", level: str = "-Os", extra: tuple = (), **sources: str) -> Path:
         folder = self.root / name
         folder.mkdir()
@@ -496,7 +526,7 @@ class ObjectTests(Case):
             static inline int go(int x) { return o->go(x) + 1; } int one(int x) { return go(x); } int two(int x) { return go(x + 1); }
             __attribute__((used)) static int target(int x) { volatile char b[40]; b[0] = x; return b[0]; }""")
         text = starter(str(head), [])[0]
-        self.assertIn("# 2 affected: indirect at a.c:2, inlined into 2 functions", text)
+        self.assertIn("# 2 affected: indirect at a.c:2, in 2 functions", text)
         for line in '[assume."a.c:*"]', 'calls = ["?"]':
             text = text.replace("# " + line, line)
         for answer, expected in ("?", {"indirect"}), ("target", set()):

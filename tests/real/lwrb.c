@@ -3,7 +3,7 @@
 // include: lwrb/src/include
 #include "real.h"
 #include "lwrb/lwrb.h"
-static lwrb_t ring; static uint8_t room[17], out[20]; static size_t at;
+static lwrb_t ring; static uint8_t room[17], out[20]; static lwrb_sz_t at;
 void t_init(void) { check(lwrb_init(&ring, room, 17)); }
 void t_write(void) { lwrb_advance(&ring, 11); lwrb_skip(&ring, 11); check(lwrb_write(&ring, "hello wrap", 10) == 10); }
 void t_find(void) { check(lwrb_find(&ring, "wrap", 4, 0, &at)); }
