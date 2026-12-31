@@ -34,11 +34,11 @@ typedef struct { char *name; fn entry; int prio; u32 instances, words; u32 *stac
 void *osThreadCreate(const def_t *, void *);
 int start_bytes(const char *, u32, int, fn, void *);
 int start_app(fn, u32);
-extern volatile u32 sink; u32 work(u32);
+extern volatile u32 sink; u32 work(u32); extern void *handle;
 """
 # Each creator uses everything it is given, as a real one does.
 KERNEL = HEADER + """
-volatile u32 sink;
+volatile u32 sink; void *handle;
 #define N __attribute__((noinline))
 N u32 work(u32 x) { return sink += x; }
 N void *pvPortMalloc(u32 size) { sink = size; return (void *)sink; }
@@ -47,7 +47,7 @@ N int xTaskCreate(fn f, const char *n, u16 d, void *p, u32 q, void **h)
 N void *xTaskCreateStatic(fn f, const char *n, u32 d, void *p, u32 q, u32 *s, void *t)
 { for (u32 i = 0; i < d; i++) s[i] = 0xa5a5a5a5; sink = (u32)f; sink = *n; sink = (u32)p; sink = q; work(d); return t; }
 N void *osThreadNew(fn f, void *p, const attr_t *a)
-{ sink = (u32)f; sink = (u32)p; if (a) { sink = a->size; sink = a->prio; } work(1); return (void *)sink; }
+{ sink = (u32)f; sink = (u32)p; if (a) { sink = a->prio; if (a->mem && a->cb) sink = a->cb_size; sink = a->size; } work(1); return (void *)sink; }
 N u32 _tx_thread_create(void *t, const char *n, void (*f)(u32), u32 i, void *s, u32 z, u32 p, u32 q, u32 l, u32 a)
 { sink = (u32)t; sink = *n; sink = (u32)f; sink = i; sink = (u32)s; sink = z; sink = p; sink = q; sink = l; sink = a; return work(z); }
 N void *z_impl_k_thread_create(void *t, void *s, u32 z, fn f, void *a, void *b, void *c, int p, u32 o, long long d)
@@ -71,6 +71,7 @@ def program(rng: random.Random) -> tuple[str, dict[str, int | None]]:
         name, api = f"task_{number}", rng.choice(APIS)
         size = common if rng.random() < 0.3 else 8 * rng.randrange(32, 2048)
         sizes[name] = size
+        entry = name
         prio, params = rng.randrange(1, 32), rng.choice(("0", f"&buffer_{number}", str(rng.randrange(1, 99)), str(4 * rng.randrange(64, 1024))))
         parts.append(f"static {'u32' if api == 'tx' else 'void *'} seen_{number}; static u32 buffer_{number}[{size // 4}], block_{number}[40];\n"
                      f"void {name}({'u32' if api == 'tx' else 'void *'} p) {{ seen_{number} = p; for (;;) work({number}); }}")
@@ -78,6 +79,12 @@ def program(rng: random.Random) -> tuple[str, dict[str, int | None]]:
             parts.append(f'__attribute__((used)) const struct static_thread _k_thread_data_{name} = '
                          f'{{block_{number}, buffer_{number}, {size}, {name}, 0, 0, 0, {prio}, 0, "{name}"}};')
             continue
+        handle, slices = rng.choice(("0", "&handle")), rng.choice((0, 4, 1000, 4 * rng.randrange(64, 1024)))
+        # Only the running program knows which task this creates, so no size may be given to it or to another one.
+        if api != "osThreadCreate" and rng.random() < 0.1:
+            entry = f"hook_{number}"
+            parts.append(f"{'void (*volatile ' + entry + ')(u32)' if api == 'tx' else 'volatile fn ' + entry} = {name};")
+            sizes[name] = None
         local = ""
         if api in ("osThreadNew", "osThreadCreate"):
             stack = rng.choice(("0, 0", f"buffer_{number}, block_{number}"))
@@ -89,15 +96,15 @@ def program(rng: random.Random) -> tuple[str, dict[str, int | None]]:
             else:
                 parts.append(define)
         create = {
-            "xTaskCreate": f'xTaskCreate({name}, "{name}", {size // 4}, (void *){params}, {prio}, 0);',
-            "xTaskCreateStatic": f'sink = (u32)xTaskCreateStatic({name}, "{name}", {size // 4}, (void *){params}, {prio}, '
+            "xTaskCreate": f'xTaskCreate({entry}, "{name}", {size // 4}, (void *){params}, {prio}, {handle});',
+            "xTaskCreateStatic": f'sink = (u32)xTaskCreateStatic({entry}, "{name}", {size // 4}, (void *){params}, {prio}, '
                                  f'buffer_{number}, block_{number});',
-            "osThreadNew": f"osThreadNew({name}, (void *){params}, &attr_{number});",
+            "osThreadNew": f"osThreadNew({entry}, (void *){params}, &attr_{number});",
             "osThreadCreate": f"osThreadCreate(&attr_{number}, (void *){params});",
-            "start_bytes": f'start_bytes("{name}", {size}, {prio}, {name}, (void *){params});',
-            "start_app": f"start_app({name}, {size});",
-            "tx": f'_tx_thread_create(block_{number}, "{name}", {name}, {number}, buffer_{number}, {size}, {prio}, {prio}, 0, 1);',
-            "k": f"z_impl_k_thread_create(block_{number}, buffer_{number}, {size}, {name}, (void *){params}, 0, 0, {prio}, 0, {prio});",
+            "start_bytes": f'start_bytes("{name}", {size}, {prio}, {entry}, (void *){params});',
+            "start_app": f"start_app({entry}, {size});",
+            "tx": f'_tx_thread_create(block_{number}, "{name}", {entry}, {number}, buffer_{number}, {size}, {prio}, {prio}, {slices}, 1);',
+            "k": f"z_impl_k_thread_create(block_{number}, buffer_{number}, {size}, {entry}, (void *){params}, 0, 0, {prio}, 0, {prio});",
         }[api]
         calls.append(f"{{ {local}{create} }}" if local else create)
         # Some tasks are created again elsewhere, with another size or one that only the running program knows.
@@ -107,7 +114,7 @@ def program(rng: random.Random) -> tuple[str, dict[str, int | None]]:
             known = rng.random() < 0.5
             before, _, after = create.partition(f", {size // unit}")
             calls.append(f"{before}, {other // unit if known else 'work(8)'}{after}")
-            sizes[name] = min(size, other) if known else None
+            sizes[name] = min(size, other) if known and entry == name else None
     body = []
     while calls and rng.random() < 0.5:  # tasks to choose from: compilers let their calls share an end
         count = rng.randrange(2, 7)

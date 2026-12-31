@@ -881,9 +881,19 @@ class ObjectTests(Case):
                 const char *const volatile table[] = { &even };
                 int main(void) { return print(small, 1) + ((int (*)(put *, int))(table[0] + 1))(large, 1); }""",
         }
+        open_ |= {
+            "chosen by setjmp": """void __aeabi_unwind_cpp_pr0(void) {} int setjmp(void *); void longjmp(void *, int); long long context[30]; put *const table[] = { small, large };
+                N int run(void) { int again = setjmp(context); int r = table[again](1); if (!again) longjmp(context, 1); return r + 1; }
+                int main(void) { return run() + 1; }""",
+            "read through address 0": """struct driver { int id; put *out; } const uart = { 7, small };
+                __asm(".pushsection .vectors, \\"a\\"\\n.word 0x20001000, large\\n.popsection");
+                N int print(const struct driver *d) { return d->out(1) + 1; } int main(void) { return print(&uart) + print(0); }""",
+        }
+        linking = {"called through its even address": ("-Wl,--defsym=even=ADDR(.print)",), "read through address 0": ("-Wl,--section-start=.vectors=0",),
+                   "chosen by setjmp": ("-Wl,-u,setjmp,-u,longjmp", "-lc")}
         for name, source in open_.items():
             with self.subTest(name):
-                extra = ("-Wl,--defsym=even=ADDR(.print)",) if "even" in name else ()
+                extra = linking.get(name, ())
                 self.assertEqual(self.callbacks(name.replace(" ", "_"), bodies + source, extra=extra)[1], {"indirect"})
 
     def test_a_callback_from_assembly_is_followed_only_when_the_image_proves_it(self):
@@ -940,21 +950,36 @@ class ObjectTests(Case):
                                  {"blink": 512, "radio": 1200, "log_": 2048})
 
     def test_a_size_that_could_be_something_else_is_left_open(self):
+        attributes = "typedef struct { const char *name; unsigned bits; void *cb; unsigned cb_size; void *mem; unsigned size; } attr_t; "
         cases = {
-            "changed attributes": """typedef struct { const char *name; unsigned bits; void *cb; unsigned cb_size; void *mem; unsigned size; } attr_t;
-                attr_t attr = { .size = 1024 }; N void *osThreadNew(void *f, void *p, const attr_t *a) { n = a->size; return 0; }
+            "changed attributes": attributes + """attr_t attr = { .size = 1024 }; N void *osThreadNew(void *f, void *p, const attr_t *a) { n = a->size; return 0; }
                 int main(void) { attr.size = 256; osThreadNew(one, 0, &attr); osThreadNew(two, 0, &attr); return n; }""",
             "multiplied priority": """N void *pvPortMalloc(unsigned size) { n = size; return 0; }
                 static __attribute__((noinline)) int xTaskCreate(void *f, const char *name, unsigned words, void *p, unsigned priority)
                 { pvPortMalloc(words * 4); n = (unsigned)f + priority * 4; return 1; }
                 int main(void) { xTaskCreate(one, 0, 100, 0, 128); xTaskCreate(two, 0, 100, 0, 256); return n; }""",
+            "larger buffers": """char s1[512], s2[1024], t1[90], t2[90]; static __attribute__((noinline)) void *xTaskCreateStatic(void *f, const char *name,
+                unsigned words, void *p, unsigned priority, void *stack, void *tcb) { n = words * 4; n = (int)f + (int)p + (int)stack; return tcb; }
+                int main(void) { xTaskCreateStatic(one, 0, 100, (void *)128, 1, s1, t1); xTaskCreateStatic(two, 0, 100, (void *)256, 1, s2, t2); return n; }""",
+            "time slice": """char s1[512], s2[512], t1[90], t2[90]; static __attribute__((noinline)) int _tx_thread_create(void *t, char *name, void *f,
+                unsigned p, void *stack, unsigned size, unsigned priority, unsigned threshold, unsigned slice, unsigned start)
+                { n = size; n = (int)t + (int)f + p + (int)stack + slice + priority + threshold + start; return 0; }
+                int main(void) { _tx_thread_create(t1, "", one, 1, s1, 512, 9, 9, 1000, 1); _tx_thread_create(t2, "", two, 2, s2, 512, 9, 9, 2000, 1); return n; }""",
+            "context like attributes": attributes + """const attr_t attr = { .size = 256 }; struct { int a[5], other; } const volatile
+                c1 = { {0}, 1024 }, c2 = { {0}, 2048 }; static __attribute__((noinline)) void *osThreadNew(void *f, void *p, const attr_t *a)
+                { n = a->size; n = (int)f + ((const volatile int *)p)[5]; return p; }
+                int main(void) { osThreadNew(one, (void *)&c1, &attr); osThreadNew(two, (void *)&c2, &attr); return n; }""",
+            "same handle": """void *volatile hook = two; void *handle; N int xTaskCreate(void *f, const char *name, unsigned words, void *p, unsigned priority, void **to)
+                { n = words; *to = f; return 1; }
+                int main(void) { xTaskCreate(one, "", 256, 0, 1, &handle); xTaskCreate(hook, "", 64, 0, 1, &handle); xTaskCreate(two, "", n, 0, 1, 0); return n; }""",
         }
         for name, source in cases.items():
             with self.subTest(name):
                 head = self.link(name.replace(" ", "_"), a="""#define N __attribute__((noipa))
                     volatile unsigned n; void one(void *p) { for (;;) n++; } void two(void *p) { for (;;) n--; } """ + source)
                 stacks = self.stacks(head, starter(str(head), [])[0])
-                self.assertEqual({task: stacks[task][0] for task in ("one", "two")}, {"one": None, "two": None})
+                self.assertEqual({task: stacks[task][0] for task in ("one", "two")},
+                                 {"one": 1024 if name == "same handle" else None, "two": None})
 
     def test_a_size_is_not_given_to_a_task_of_the_same_name(self):
         one = """static __attribute__((used)) void task(void *p) { volatile char b[%d]; for (;;) b[0]++; } int xTaskCreate(void *, const char *, unsigned);

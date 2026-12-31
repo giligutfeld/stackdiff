@@ -26,18 +26,20 @@ class Creator:
     entry: int | str  # the task function, or its name when it is always the same
     size: int  # the stack size
     unit: int = 1  # bytes per unit of that size
+    memory: tuple[int, ...] = ()  # the stack and the control block, which no two tasks share
     context: bool = True  # whether a switch saves the other registers on the task's stack too
     wrapper: str = ""  # the function that calls the task
 
 
-_ZEPHYR = Creator(3, 2, context=False, wrapper="z_thread_entry")
-_THREADX = Creator(2, 5, wrapper="_tx_thread_shell_entry")
+_ZEPHYR = Creator(3, 2, memory=(0, 1), context=False, wrapper="z_thread_entry")
+_THREADX = Creator(2, 5, memory=(0, 4), wrapper="_tx_thread_shell_entry")
 _FREERTOS = Creator(0, 2, 4)
+_FREERTOS_STATIC = Creator(0, 2, 4, memory=(5, 6))
 _CREATORS = {
     "xTaskCreate": _FREERTOS,
-    "xTaskCreateStatic": _FREERTOS,
+    "xTaskCreateStatic": _FREERTOS_STATIC,
     "xTaskCreateAffinitySet": _FREERTOS,
-    "xTaskCreateStaticAffinitySet": _FREERTOS,
+    "xTaskCreateStaticAffinitySet": _FREERTOS_STATIC,
     "osThreadNew": Creator(0, _ATTRIBUTES),
     "_tx_thread_create": _THREADX,
     "_txe_thread_create": _THREADX,
@@ -130,7 +132,7 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
     owners = {}  # tasks by the memory that they were created with
     for name, _, arguments, _ in calls:
         if name in _CREATORS and isinstance(entry := _CREATORS[name].entry, int) and arguments[entry] in named:
-            owners |= {(name, n, value): arguments[entry] for n, value in enumerate(arguments) if value and room(value)}
+            owners |= {arguments[n]: arguments[entry] for n in _CREATORS[name].memory if arguments[n]}
     moved: dict[int, list] = {}  # calls of copies that the optimiser made
     for name, target, arguments, members in calls:
         source = _CLONE.sub("", name)
@@ -144,24 +146,24 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
         else:
             size = attribute(arguments[2], members[2]) if creator.size == _ATTRIBUTES else arguments[creator.size]
             tasks_here = {arguments[creator.entry]} if arguments[creator.entry] else {
-                owners.get((name, n, value)) for n, value in enumerate(arguments)}
+                owners.get(arguments[n]) for n in creator.memory}
             for task in tasks_here:
                 add(named.get(task, []), size and size * creator.unit, source, creator)
 
     for target, calls in moved.items():
         # Arguments that never change are gone from a copy, so the others are elsewhere. One of them is the
-        # size if it looks like one in every call where it is known, and not like an address.
+        # size if the copy uses it as one, or if every stack that comes with it is that large.
         creator = calls[0][1]
         if creator.size == _ATTRIBUTES:
             columns = [[attribute(args[entry + n], members[entry + n]) for _, _, entry, args, members in calls]
-                       for n in (1, 2) if image.reads(target, calls[0][2] + n, _SIZE)]
-        elif creator.unit > 1:  # the copy itself shows which one is a number of words, or the stacks that come with it
-            columns = [[args[n] and args[n] * creator.unit for *_, args, _ in calls]
-                       for n in range(ARGUMENTS) if image.allocates(target, n) or all(
-                           args[n] is None or args[n] * creator.unit in {room(value) for value in args if value} for *_, args, _ in calls)]
+                       for n in (1, 2) if image.reads(target, calls[0][2] + n, _SIZE - 4, _SIZE)]
+        elif creator is _ZEPHYR:  # everything before it is an address
+            columns = [[size and (0 if room(size) else size) for size in (args[max(entry - 1, 0)] for _, _, entry, args, _ in calls)]]
         else:
-            columns = [[size and (0 if room(size) else size)
-                        for size in (args[max(entry + creator.size - creator.entry, 0)] for _, _, entry, args, _ in calls)]]
+            columns = [[args[n] and args[n] * creator.unit for *_, args, _ in calls] for n in range(ARGUMENTS)
+                       if creator.unit > 1 and image.allocates(target, n)
+                       or (creator.unit == 1 or image.multiplies(target, n)) and all(
+                           args[n] is None or args[n] * creator.unit in {room(value) for value in args if value} for *_, args, _ in calls)]
         if len({entry for _, _, entry, *_ in calls}) > 1:
             columns = []
         columns = [c for c in columns if any(c) and all(s is None or _SURE <= s < _LIMIT and s % 4 == 0 for s in c)]

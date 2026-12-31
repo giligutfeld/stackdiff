@@ -275,6 +275,7 @@ class Walk:
                     self.after[pos] = following, targets
                 self.opaque |= size == 0 or not targets and table_jump(h1, h2)
             self.leaves |= calls | {pos: to for pos, to in branches.items() if not any(a <= to < b for a, b in parts)}
+        self.opaque |= any(label in _TWICE for to in self.leaves.values() for label in image.labels.get(section.address + to, ()))
         self.states: dict[tuple, list[dict]] = {}
         self.careful = False  # others may write to the stack slots
         self._run()
@@ -454,6 +455,7 @@ _STATES = 4  # enough where only the origin of a pointer matters
 _GETTER = 32  # bytes of a function that only returns a constant
 _DEPTH = 12  # functions to look through for one pointer
 _MEMORY = re.compile("alloc|memset", re.I)
+_TWICE = {"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"}  # they return again later, when registers and slots hold other values
 
 
 @dataclass
@@ -554,7 +556,8 @@ class Image:
                 walk = self.walk(address, 1)
                 values = {state.get(0) for pos, (h1, _) in walk.code.items() if h1 == 0x4770 for state in walk.at(pos)}
                 ends = sum(ends_flow(*code) for code in walk.code.values())
-                if len(values) == 1 and ends == 1 and not (walk.leaves or walk.opaque or walk.runs_on) and isinstance(value := values.pop(), int):
+                stores = any((access := _access(*code)) and not access.load and access.base != SP for code in walk.code.values())
+                if len(values) == 1 and ends == 1 and not stores and not (walk.leaves or walk.opaque or walk.runs_on) and isinstance(value := values.pop(), int):
                     self._returned[address] = value
         return self._returned[address]
 
@@ -593,27 +596,52 @@ class Image:
                 return None
         return found
 
-    def allocates(self, address: int, number: int, seen: frozenset = frozenset()) -> bool:
+    def _handed(self, address: int, number: int):
+        """Where an argument of a function goes unchanged: addresses, walks and which argument it is there."""
+        places = [(address, number)]
+        for address, number in places:
+            if len(places) > _DEPTH or (walk := self._walk(address)) is None:
+                return
+            yield self.functions[address][0].address, walk, ("arg", number)
+            for pos, callee in walk.leaves.items():
+                for state in walk.at(pos):
+                    for n in range(ARGUMENTS):
+                        place = self.functions[address][0].address + callee, n
+                        if _origin(walk.argument(state, n)) == ("arg", number) and place not in places:
+                            places.append(place)
+
+    def allocates(self, address: int, number: int) -> bool:
         """Whether a function reserves or fills as many words as an argument says."""
-        if (address, number) in seen or len(seen) > _DEPTH or (walk := self._walk(address)) is None:
-            return False
-        argument, seen, section = ("arg", number), seen | {(address, number)}, self.functions[address][0]
-        for pos, callee in walk.leaves.items():
-            callee += section.address
-            memory = any(_MEMORY.search(label) for label in self.labels.get(callee, ()))
-            for state in walk.at(pos):
-                for n in range(ARGUMENTS):
-                    value = _origin(walk.argument(state, n))
-                    if value == argument and self.allocates(callee, n, seen):
-                        return True
-                    if memory and isinstance(value, tuple) and value[0] == "words" and _origin(value[1]) == argument:
+        for origin, walk, argument in self._handed(address, number):
+            for pos, callee in walk.leaves.items():
+                if any(_MEMORY.search(label) for label in self.labels.get(origin + callee, ())):
+                    values = [_origin(walk.argument(state, n)) for state in walk.at(pos) for n in range(4)]
+                    if any(isinstance(v, tuple) and v[0] == "words" and _origin(v[1]) == argument for v in values):
                         return True
         return False
 
-    def reads(self, address: int, number: int, offset: int) -> bool:
-        """Whether a function reads the word at this distance from where an argument points."""
-        value, walk = ("load", ("arg", number), offset), self._walk(address)
-        return walk is not None and any(value in state.values() for states in walk.states.values() for state in states)
+    def multiplies(self, address: int, number: int) -> bool:
+        """Whether a function multiplies an argument by 4, as it must with a size in words."""
+        for _, walk, argument in self._handed(address, number):
+            for pos, (h1, h2) in walk.code.items():
+                source = other = None
+                if h2 is None:
+                    source = h1 >> 3 & 7 if h1 & 0xFFC0 == 0x0080 else None
+                elif h1 & 0xFE00 == 0xEA00 and h2 & 0x70F0 == 0x0080:
+                    source, other = h2 & 0xF, h1 & 0xF
+                elif h1 & 0xFE80 == 0xF800 and h2 & 0x0FF0 == 0x0020:
+                    source = h2 & 0xF
+                # x + x * 4 is a step towards another factor.
+                if source is not None and any(_origin(state.get(source)) == argument != _origin(state.get(other)) for state in walk.at(pos)):
+                    return True
+        return False
+
+    def reads(self, address: int, number: int, *offsets: int) -> bool:
+        """Whether a function reads the words at these distances from where an argument points."""
+        if (walk := self._walk(address)) is None:
+            return False
+        seen = {value for states in walk.states.values() for state in states for value in state.values()}
+        return all(("load", ("arg", number), offset) in seen for offset in offsets)
 
     def _walk(self, address: int) -> Walk | None:
         if address not in self._walks:
@@ -634,9 +662,11 @@ class Image:
             return {_bits(base, *rest[1:]) for base in bases}
         if kind == "add":
             return {base + rest[1] & _MASK for base in bases}
-        # A null pointer among others says that there is nothing to read. Alone it can mean address 0.
         found = {self.word(base + rest[1] & _MASK) for base in bases if base}
-        return None if None in found or bases == {0} else found
+        # A null pointer among others says that there is nothing to read, unless something is there.
+        if None in found or 0 in bases and (not found or self.word(rest[1] & _MASK) is not None):
+            return None
+        return found
 
     def _passed(self, function: int, number: int, active: frozenset) -> set[int] | None:
         """Every number that can arrive as this argument."""
