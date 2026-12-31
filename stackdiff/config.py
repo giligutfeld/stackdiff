@@ -14,6 +14,7 @@ class Entry:
     name: str
     budget: int | None = None
     overhead: int = 0
+    fpu_overhead: int = 0  # added when the code reached from here uses the FPU
 
 
 MEASURED = "measured"  # frame = "measured": what the machine code shows is right
@@ -75,7 +76,7 @@ def parse_config(text: str) -> Config:
     if not isinstance(entries, list):
         raise StackDiffError("entry points are written as [[entry]]")
     for item in entries:
-        _check_keys(item, {"name", "budget", "overhead"}, "[[entry]]")
+        _check_keys(item, {"name", "budget", "overhead", "fpu_overhead"}, "[[entry]]")
         name = item.get("name")
         if not isinstance(name, str) or not name:
             raise StackDiffError("every [[entry]] needs a name")
@@ -83,7 +84,7 @@ def parse_config(text: str) -> Config:
             raise StackDiffError(f"entry '{name}' is listed twice")
         where = f"entry '{name}'"
         config.entries.append(
-            Entry(name, _size(item, "budget", where), _size(item, "overhead", where, 0))
+            Entry(name, _size(item, "budget", where), _size(item, "overhead", where, 0), _size(item, "fpu_overhead", where, 0))
         )
 
     assume = raw.get("assume", {})

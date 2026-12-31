@@ -8,6 +8,7 @@ from .newlib import AT_MOST_ONCE
 
 _SEARCH_LIMIT = 20_000
 _ROUND_LIMIT = 1_000
+FPU = "FPU registers"  # step of a chain; its location is the function that uses them
 
 
 @dataclass
@@ -60,7 +61,7 @@ def apply_assumptions(build: Build, config: Config, newer: Build | None = None) 
         for function in functions:
             if fact.stack is not None:
                 function.total = fact.stack
-                function.edges, function.unknowns = [], set()
+                function.replaced, function.edges, function.unknowns = function.edges, [], set()
             if fact.frame == MEASURED:
                 # Nothing was measured if SP comes from a register or execution runs past the end.
                 function.unknowns = {u for u in function.unknowns if not (
@@ -260,12 +261,30 @@ class Analysis:
                     used -= prefix.pop()[1]
         return best
 
-    def depth(self, name: str, overhead: int = 0) -> Depth | None:
+    def fpu_user(self, roots: list[str]) -> Function | None:
+        """The nearest function that uses the FPU, or may do so for all we know. Unknown callees are not counted."""
+        queue, seen = list(roots), set(roots)
+        for identity in queue:
+            function = self.build.functions[identity]
+            if function.total == 0:  # left out by the config
+                continue
+            if function.fpu or function.fpu is None and not function.unknowns:
+                return function
+            for edge in function.edges + function.replaced:
+                if edge.target not in seen:
+                    seen.add(edge.target)
+                    queue.append(edge.target)
+        return None
+
+    def depth(self, name: str, overhead: int = 0, fpu_overhead: int = 0) -> Depth | None:
         roots = self.build.find(name)
         if not roots:
             return None
         value, chain = max((self.best[r.id] for r in roots), key=lambda item: item[0])
         steps = [self._step(*item) for item in chain]
+        if fpu_overhead and (user := self.fpu_user([r.id for r in roots])):
+            steps.insert(0, Step("(fpu)", FPU, user.label, fpu_overhead))
+            value += fpu_overhead
         if overhead:
             steps.insert(0, Step("(overhead)", "configured overhead", "", overhead))
         return Depth(value + overhead, steps, self.unknowns([r.id for r in roots]))

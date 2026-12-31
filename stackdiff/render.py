@@ -1,6 +1,6 @@
 """JSON and GitHub-flavoured Markdown output."""
 
-from .analyze import Depth, Finding
+from .analyze import FPU, Depth, Finding
 from .diff import EntryDiff, Report
 
 MARKER = "<!-- stackdiff -->"
@@ -58,6 +58,8 @@ def _chain(depth: Depth, before: dict[str, int] | None) -> list[str]:
         size = f"{step.bytes} (tail call)" if step.tail else str(step.bytes)
         was = f" {before.get(step.key, '—')} |" if before is not None else ""
         place = _code(step.location) if step.location else ""
+        if step.label == FPU:
+            place = "used by " + place
         lines.append(f"| {_code(step.label)} | {size} |{was} {place} |")
     return lines
 
@@ -65,7 +67,10 @@ def _chain(depth: Depth, before: dict[str, int] | None) -> list[str]:
 def _facts(item: EntryDiff) -> list[str]:
     lines = [f"- ❌ {problem}" for problem in item.problems]
     for cause in item.causes:
-        if cause.replaces:
+        if cause.label == FPU:
+            what = f"now saved too, because {_code(cause.location)} uses the FPU" if cause.after else \
+                "no longer saved, because nothing here uses the FPU now"
+        elif cause.replaces:
             what = f"({cause.after} bytes) took the place of {_code(cause.replaces)}, same size"
         elif cause.before is None:
             what = f"joined the deepest chain ({cause.after} bytes)"

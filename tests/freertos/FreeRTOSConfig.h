@@ -1,0 +1,25 @@
+#define configUSE_PREEMPTION 1
+#define configUSE_IDLE_HOOK 0
+#define configUSE_TICK_HOOK 0
+#define configCPU_CLOCK_HZ 25000000
+#define configTICK_RATE_HZ 1000
+#define configMAX_PRIORITIES 5
+#define configMINIMAL_STACK_SIZE 128
+#define configMAX_TASK_NAME_LEN 16
+#define configTICK_TYPE_WIDTH_IN_BITS TICK_TYPE_WIDTH_32_BITS
+#define configSUPPORT_STATIC_ALLOCATION 1
+#define configSUPPORT_DYNAMIC_ALLOCATION 0
+#define configKERNEL_PROVIDED_STATIC_MEMORY 1
+#define configCHECK_FOR_STACK_OVERFLOW 0
+#define configPRIO_BITS 3
+#define configKERNEL_INTERRUPT_PRIORITY 0xE0
+#define configMAX_SYSCALL_INTERRUPT_PRIORITY 0x40
+#define configCHECK_HANDLER_INSTALLATION 0
+#define configENABLE_FPU HARD_FLOAT
+#define configENABLE_MPU 0
+#define configENABLE_MVE 0
+#define configENABLE_TRUSTZONE 0
+#define configRUN_FREERTOS_SECURE_ONLY 1
+#define INCLUDE_uxTaskGetStackHighWaterMark 1  // fills new stacks with 0xA5
+#define INCLUDE_vTaskDelay 1
+#define INCLUDE_vTaskSuspend 1

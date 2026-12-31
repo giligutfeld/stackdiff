@@ -83,41 +83,55 @@ def needed(folder: Path, chosen: int) -> int | str:
     return high * 8
 
 
-def measure(name: str, sources: Path, flags: list[str]) -> list[dict]:
+def build(name: str, sources: Path, flags: list[str], folder: Path, runtime: Path, linker: str,
+          extra: dict[str, str] | None = None, options: list[str] | None = None, more: list[Path] | None = None) -> list[str]:
+    """Link one project's tests with a runtime into folder/p.elf. extra: generated files. Returns the tests' names."""
     text = (HERE / "real" / f"{name}.c").read_text()
     root = checkout(name, sources, *header(text, "repo"))
     if also := header(text, "also"):
         checkout(*also[:1], sources, *also[1:])
     names = re.findall(r"^void t_(\w+)\(void\)", text, re.M)
+    (folder / "link.ld").write_text(linker)
+    for file, content in (extra or {}).items():
+        (folder / file).write_text(content)
+    without = header(text, "without")
+    files = [f for pattern in header(text, "sources") for f in sorted(root.glob(pattern)) if f.name not in without]
+    base = ["arm-none-eabi-gcc", "-mthumb", "-w", "-ffunction-sections", "-fstack-usage", "-fcallgraph-info=su", *flags]
+    include = [*header(text, "flags"), *(f"-I{root / i}" for i in header(text, "include")), f"-I{HERE / 'real'}"]
+    (folder / "tests.c").write_text("".join(f"void t_{n}(void);\n" for n in names)
+                                    + f"void (*const tests[])(void) = {{{', '.join('t_' + n for n in names)}, 0}};\n")
+    jobs = [(f, folder / f"{number}_{f.stem}.o", include) for number, f in enumerate(files)]
+    jobs += [(HERE / "real" / f"{name}.c", folder / "test.o", include), (folder / "tests.c", folder / "tests.o", [])]
+    # libc needs the runtime's _sbrk, which link-time optimisation would drop too early.
+    jobs += [(runtime, folder / "runtime.o", [*(options or []), "-fno-lto"])]
+    jobs += [(f, folder / f"{f.stem}_.o", options or []) for f in more or []]
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for done in pool.map(lambda job: subprocess.run([*base, *job[2], "-c", str(job[0]), "-o", str(job[1])],
+                                                        capture_output=True, text=True), jobs):
+            if done.returncode:
+                raise SystemExit(f"{name}: {done.stderr[:1500]}")
+    linked = subprocess.run([*base, "-nostartfiles", "-T", "link.ld", "-Wl,--gc-sections",
+                             *(str(out) for _, out, _ in jobs), "-o", "p.elf", "-lm"],
+                            cwd=folder, capture_output=True, text=True)
+    if linked.returncode:
+        raise SystemExit(f"{name}: {linked.stderr[:1500]}")
+    return names
+
+
+def analyse(name: str, folder: Path) -> Analysis:
+    facts = HERE / "real" / f"{name}.toml"
+    config = parse_config(facts.read_text() if facts.exists() else "")
+    config.libraries = ["p.elf"]
+    return Analysis(load(folder, config), config)
+
+
+def measure(name: str, sources: Path, flags: list[str]) -> list[dict]:
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
-        (folder / "link.ld").write_text(LINKER)
-        (folder / "tests.c").write_text("".join(f"void t_{n}(void);\n" for n in names)
-                                        + f"void (*const tests[])(void) = {{{', '.join('t_' + n for n in names)}, 0}};\n")
-        without = header(text, "without")
-        files = [f for pattern in header(text, "sources") for f in sorted(root.glob(pattern)) if f.name not in without]
-        base = ["arm-none-eabi-gcc", "-mthumb", "-w", "-ffunction-sections", "-fstack-usage", "-fcallgraph-info=su", *flags]
-        extra = [*header(text, "flags"), *(f"-I{root / i}" for i in header(text, "include")), f"-I{HERE / 'real'}"]
-        jobs = [(f, folder / f"{number}_{f.stem}.o") for number, f in enumerate(files)]
-        jobs += [(HERE / "real" / f"{name}.c", folder / "test.o"), (HERE / "real" / "runtime.c", folder / "runtime.o"),
-                 (folder / "tests.c", folder / "tests.o")]
+        names = build(name, sources, flags, folder, HERE / "real" / "runtime.c", LINKER)
+        analysis = analyse(name, folder)
+        rows = []
         with ThreadPoolExecutor(os.cpu_count()) as pool:
-            # libc needs the runtime's _sbrk, which link-time optimisation would drop too early.
-            for done in pool.map(lambda job: subprocess.run(
-                    [*base, *extra, *["-fno-lto"][:job[0].stem == "runtime"], "-c", str(job[0]), "-o", str(job[1])],
-                    capture_output=True, text=True), jobs):
-                if done.returncode:
-                    raise SystemExit(f"{name}: {done.stderr[:1500]}")
-            linked = subprocess.run([*base, "-nostartfiles", "-T", "link.ld", "-Wl,--gc-sections",
-                                     *(str(out) for _, out in jobs), "-o", "p.elf", "-lm"],
-                                    cwd=folder, capture_output=True, text=True)
-            if linked.returncode:
-                raise SystemExit(f"{name}: {linked.stderr[:1500]}")
-            facts = HERE / "real" / f"{name}.toml"
-            config = parse_config(facts.read_text() if facts.exists() else "")
-            config.libraries = ["p.elf"]
-            analysis = Analysis(load(folder, config), config)
-            rows = []
             for test, stack in zip(names, pool.map(lambda i: needed(folder, i), range(len(names)))):
                 depth = analysis.depth(f"t_{test}")
                 unknown = sorted({(f.unknown.kind, f.unknown.function, f.unknown.detail) for f in depth.unknowns})

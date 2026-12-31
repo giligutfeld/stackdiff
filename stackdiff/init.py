@@ -18,8 +18,8 @@ from .tasks import Task
 _UNKNOWNS = 25
 _SITES = 40  # pointer calls one answer can sensibly cover
 _SHOWN = 12
-_EXCEPTION = 36, 108  # what an interrupt puts on the stack it interrupts, without and with FPU state
-_SWITCH = 36, 100  # what a task switch adds, except where the RTOS keeps it elsewhere
+_EXCEPTION = 36, 72  # what an interrupt puts on the stack it interrupts; and what more if the FPU was used
+_SWITCH = 36, 64  # what a task switch adds, except where the RTOS keeps it elsewhere
 _TOP = 8  # what such an RTOS leaves unused at the start of a stack
 _CALLERS = 3  # how many make a function that never returns look like a failure handler
 _FAILURE = re.compile(r"assert|panic|fatal|^abort|error_?handler", re.I)
@@ -98,11 +98,11 @@ def _failures(analysis: Analysis) -> list[tuple[int, Function]]:
     return sorted(found, key=lambda c: (-c[0], c[1].label))[:5]
 
 
-def _tasks(build, objects: list) -> dict[str, tuple[Task, int]]:
-    """By function id: how each RTOS task was created, and what switching away from it needs on its stack."""
+def _tasks(build, objects: list) -> dict[str, tuple[Task, int, int]]:
+    """By function id: how each RTOS task was created, what switching away from it needs on its stack, and what
+    more if it uses the FPU."""
     found = {}
     for obj in objects:
-        fpu = obj.hard_float or any(code.saves_fpu for code in obj.functions.values())
         limit = 8 * any(code.stack_limit for code in obj.functions.values())  # PSPLIM is saved too
         by_name: dict[str, list[Task]] = {}
         for name, task in obj.tasks.items():
@@ -111,26 +111,30 @@ def _tasks(build, objects: list) -> dict[str, tuple[Task, int]]:
             task = min(tasks, key=lambda t: t.size or 0)
             if len({t.size for t in tasks}) > 1:  # statics that share a name
                 task = Task(None, task.source, task.creator)
-            overhead = _EXCEPTION[fpu]
+            overhead, fpu = _EXCEPTION
             if task.creator.context:
-                overhead += _SWITCH[fpu] + limit + _TOP
+                overhead, fpu = overhead + _SWITCH[0] + limit + _TOP, fpu + _SWITCH[1]
             if wrapper := task.creator.wrapper and build.find(task.creator.wrapper):
                 overhead += wrapper[0].frame
             for symbol in build.symbols.get(name, []):
-                found[symbol.function.id] = task, overhead
+                found[symbol.function.id] = task, overhead, fpu
     return found
 
 
-def _usage(rows: list[tuple[str, int, bool, int]]) -> str:
-    """The tasks that come closest to the end of their stack."""
+def _usage(rows: list[tuple[str, int, bool, int]], rare: dict[str, str]) -> str:
+    """The tasks that come closest to the end of their stack. rare: which of them reach a function of LARGE_ANGLES."""
     rows = sorted(rows, key=lambda r: -r[1] / r[3])
     width = max(len(name) for name, *_ in rows[:_SHOWN])
     lines = [f"\n{len(rows)} tasks whose stack size was found, worst first:"]
     for name, need, unknown, size in rows[:_SHOWN]:
         state = "  over" if need > size else "  incomplete" if unknown else ""
-        lines.append(f"  {name:{width}}  {need:6d}{' + ?' if unknown else '    '} of {size:6d}  {need * 100 // size:3d}%{state}")
+        lines.append(f"  {name:{width}}  {need:6d}{' + ?' if unknown else '    '} of {size:6d}  {need * 100 // size:3d}%{state}"
+                     + "  *" * (name in rare))
     if len(rows) > _SHOWN:
         lines.append(f"  and {len(rows) - _SHOWN} more")
+    for function in sorted({rare[name] for name, *_ in rows[:_SHOWN] if name in rare}):
+        lines.append(f"* includes {function}, which sin, cos and tan call only for angles above {LARGE_ANGLES[function]} radians;\n"
+                     "  the file shows how to leave it out")
     return "\n".join(lines)
 
 
@@ -154,6 +158,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     handlers = {name for obj in linked for name in obj.vectors}
     build.vectors.update(f.id for f in roots if f.name in handlers and f.binding != "local")
     tasks = _tasks(build, list(linked))
+    fpu = any(f.fpu for f in build.functions.values())
     main_stack = next((obj.main_stack for obj in linked if obj.main_stack), None)
     if linked:
         roots = [f for f in roots if f.name in linker.exported or f.name in linker.private] or roots
@@ -199,6 +204,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     blocked: dict[tuple[str, str], tuple[Finding, set[int]]] = {}
     complete, previous, listed = 0, None, 0
     usage: list[tuple[str, int, bool, int]] = []
+    rare: dict[str, str] = {}
     for number, function in enumerate(roots):
         findings = analysis.unknowns([function.id])
         complete += not findings
@@ -215,18 +221,25 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
         name, need, more = _name(analysis, function), analysis.best[function.id][0], " + ?" if findings else ""
         lines += ["[[entry]]", f"name = {_quoted(name)}"]
         if task := tasks.get(function.id):
-            size, overhead = task[0].size, task[1]
-            lines += [f"budget = {size}  # from {task[0].source}; now {need + overhead}{more}" if size else
-                      f"# budget = ?     # {task[0].source} gets a size that is not a constant; now {need + overhead}{more}",
+            size, overhead, more_fpu = task[0].size, *task[1:]
+            need += overhead + (more_fpu if fpu and analysis.fpu_user([function.id]) else 0)
+            lines += [f"budget = {size}  # from {task[0].source}; now {need}{more}" if size else
+                      f"# budget = ?     # {task[0].source} gets a size that is not a constant; now {need}{more}",
                       f"overhead = {overhead}  # the RTOS's own use of this stack, mostly registers saved when the task is preempted"]
+            if fpu:
+                lines.append(f"fpu_overhead = {more_fpu}  # more registers, counted only if something reached from here uses the FPU")
             if size:
-                usage.append((name, need + overhead, bool(findings), size))
+                usage.append((name, need, bool(findings), size))
+                chain = {build.functions[key].name for key, *_ in analysis.best[function.id][1]}
+                rare.update((name, deep) for deep in chain & LARGE_ANGLES.keys())
         else:
             lines.append(f"# budget = {main_stack if previous == 0 and main_stack else '?'}     # now {need}{more}")
         if previous == 0 and main_stack:
             lines[-1] += "; the linker script sets this size, and interrupts use the same stack"
         if previous == 2:
-            lines.append("# overhead = 36  # exception frame if this stack is the one interrupted; 108 with FPU state")
+            lines.append(f"# overhead = {_EXCEPTION[0]}  # exception frame, if interrupts can interrupt this one")
+            if fpu:
+                lines.append(f"# fpu_overhead = {_EXCEPTION[1]}")
         lines.append("")
 
     if failures := _failures(analysis):
@@ -265,7 +278,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     summary = (f"{len(roots)} entry points, {complete} complete, {len(ranked)} functions with unknowns"
                + (f"; library functions measured from {', '.join(config.libraries)}" if config.libraries else ""))
     if usage:
-        summary += _usage(usage)
+        summary += _usage(usage, rare)
     if asserts:
         summary += f"\nNot counted, because a failed assertion ends the program: {', '.join(asserts)}"
     return "\n".join(lines), summary

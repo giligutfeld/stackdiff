@@ -5,6 +5,7 @@ registers and stack slots at that call give it away.
 """
 
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 
 _ATTRIBUTES = -1  # the third argument points to an osThreadAttr_t
@@ -59,7 +60,8 @@ def find_tasks(sites: list[tuple[str, dict[int, int]]], symbols: list, named: di
     """Tasks by function name.
 
     sites: calls that create tasks, with the constants known there: registers under their number,
-    stack arguments under 16 + offset. read: returns a word of the image, or None.
+    stack arguments under 16 + offset. A call reached in several ways is there once for each.
+    read: returns a word of the image, or None.
     """
     tasks: dict[str, Task] = {}
 
@@ -72,6 +74,17 @@ def find_tasks(sites: list[tuple[str, dict[int, int]]], symbols: list, named: di
 
     def attribute(address: int | None) -> int | None:
         return read(address + 20) if address else None
+
+    objects = sorted((address, address + size) for _, address, size, info, _ in symbols if info & 0xF == 1 and address and size)
+
+    def room(address: int) -> int:
+        """Bytes from here to the end of the variable that this points into, 0 if it does not."""
+        after = bisect_right(objects, (address, _LIMIT << 8))
+        return max((end - address for _, end in objects[max(after - 8, 0) : after]), default=0)
+
+    def is_text(address: int) -> bool:
+        return (word := read(address)) is not None and all(
+            chr(byte).isprintable() and byte < 128 for byte in word.to_bytes(4, "little").split(b"\0")[0] or b"\0")
 
     moved: dict[str, list] = {}  # calls of copies that the optimiser made
     for name, values in sites:
@@ -90,16 +103,18 @@ def find_tasks(sites: list[tuple[str, dict[int, int]]], symbols: list, named: di
 
     for calls in moved.values():
         # Arguments that never change are gone from a copy, so the others are elsewhere. What is where
-        # the size should be is the size only if it looks like one in every call.
+        # the size should be is the size only if it looks like one, and not like an address, in every call.
         found = []
         for _, creator, entry, arguments in calls:
             if creator.size == _ATTRIBUTES:
-                sizes = [attribute(arguments[n]) for n in (entry + 1, entry + 2)]
+                places = [arguments[n] for n in (entry + 1, entry + 2)]
+                sizes = [attribute(place) if room(place) >= 24 else 0 for place in places if place is not None]
             else:
                 place = entry + creator.size - creator.entry
                 sizes = [arguments[place]] if place >= 0 else [0]
+                sizes = [0 if size and (room(size) or is_text(size)) else size for size in sizes]
             sizes = [size * creator.unit for size in sizes if size is not None]
-            found.append((next((s for s in sizes if _SURE <= s < _LIMIT), None), bool(sizes)))
+            found.append((next((s for s in sizes if _SURE <= s < _LIMIT and s % 4 == 0), None), bool(sizes)))
         sure = all(size or not known for size, known in found)
         for (source, creator, entry, arguments), (size, _) in zip(calls, found):
             add(named[arguments[entry]], size if sure else None, source, creator)

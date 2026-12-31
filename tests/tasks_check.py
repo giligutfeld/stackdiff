@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from stackdiff.elf import parse_object  # noqa: E402
 
 CPUS = ("-mcpu=cortex-m0", "-mcpu=cortex-m3", "-mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard", "-mcpu=cortex-m33")
+MEMORIES = (0x08000000, 0x20000000), (0, 0x20000000), (0, 0x00100000)  # code and data: low addresses look like sizes
 LEVELS = ("-O0", "-Og", "-Os", "-O2", "-O3", "-Os -flto")
 
 HEADER = """
@@ -76,6 +77,11 @@ def program(rng: random.Random) -> tuple[str, dict[str, int]]:
             "k": f"z_impl_k_thread_create(block_{number}, buffer_{number}, {size}, {name}, (void *){params}, 0, 0, {prio}, 0, {prio});",
         }[api])
     body = []
+    while calls and rng.random() < 0.5:  # tasks to choose from: compilers let their calls share an end
+        count = rng.randrange(2, 7)
+        chosen, calls = calls[:count], calls[count:]
+        body.append("switch (work(6)) { " + " ".join(f"case {n}: {call} break;" for n, call in enumerate(chosen)) + " }"
+                    if rng.random() < 0.5 else " else ".join(f"if (work({n}) > 9) {{ {call} }}" for n, call in enumerate(chosen)))
     for call in calls:
         body.append(rng.choice((
             call, f"if (work({rng.randrange(99)}) > 3) {{ {call} }}", f"if (!work(1)) return 1;\n  {call}",
@@ -96,9 +102,10 @@ def main() -> int:
         for number in range(seed, seed + programs):
             text, sizes = program(random.Random(number))
             source.write_text(text)
-            for cpu, level in product(CPUS, LEVELS):
+            for case, (cpu, level) in enumerate(product(CPUS, LEVELS), number):
+                code, data = MEMORIES[case % len(MEMORIES)]
                 command = (f"arm-none-eabi-gcc -mthumb {cpu} {level} -w -ffunction-sections -fdata-sections -nostdlib -Wl,-e,main "
-                           f"-Wl,-Ttext=0x08000000 -Wl,-Tdata=0x20000000 {source} {kernel} -lc -lgcc -o {image}")
+                           f"-Wl,-Ttext={code:#x} -Wl,-Tdata={data:#x} {source} {kernel} -lc -lgcc -o {image}")
                 subprocess.run(command.split(), check=True, capture_output=True, text=True)
                 found = parse_object(image.read_bytes(), split_names=True).tasks
                 for name, size in sizes.items():

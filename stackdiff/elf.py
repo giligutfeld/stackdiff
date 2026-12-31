@@ -35,7 +35,7 @@ class Code:
     repeats: bool = False  # SP moves down inside a loop
     stack_switch: bool = False
     stack_limit: bool = False  # sets PSPLIM, as RTOS ports for ARMv8-M do
-    saves_fpu: bool = False  # stores or loads s16-s31, as a context switch does
+    fpu: bool = False  # has floating-point instructions, so an interrupt saves their registers too
     indirect: bool = False
     register_call: bool = False  # ... by a call, not only by jumps
     own_labels: bool = False  # addresses inside the function are taken, as for a computed goto
@@ -70,7 +70,6 @@ class ObjectFile:
     vectors: set[str] = field(default_factory=set)  # those used in a section named like a vector table
     tasks: dict[str, Task] = field(default_factory=dict)  # in a linked image, by function name
     main_stack: int | None = None  # size from the linker script
-    hard_float: bool = False
     compiler: str = ""
     linked: bool = False
 
@@ -303,12 +302,34 @@ def _repeats(instructions: list, targets: dict[int, int], stops: set[int], point
     return False
 
 
-def _at_calls(instructions: list, targets: dict[int, int], stops: set[int], data: bytes, sites) -> dict[int, dict]:
-    """Constants in registers and stack arguments when execution reaches these calls, whatever the path."""
+def _table(data: bytes, pos: int, h1: int, h2: int | None, end: int) -> list[int]:
+    """Where a TBB or TBH goes. The table follows it and ends where code or the first target begins."""
+    if h1 != 0xE8DF or h2 & 0xFFE0 != 0xF000:
+        return []
+    size = 2 if h2 & 0x10 else 1
+    found, at = [], pos + 4
+    end = end if end > at else len(data)
+    while at + size <= end:
+        if offset := int.from_bytes(data[at : at + size], "little") * 2:  # else: padding
+            found.append(pos + 4 + offset)
+            end = min(end, found[-1])
+        at += size
+    return found
+
+
+_PATHS = 32  # at most this many different states are kept apart at one instruction
+
+
+def _at_calls(instructions: list, targets: dict[int, int], stops: set[int], data: bytes, sites) -> dict[int, list]:
+    """Constants in registers and stack arguments when execution reaches these calls, one dict per kind of path.
+
+    Paths stay apart because compilers let calls with different arguments share one instruction.
+    """
     after, conditional, optional = {}, 0, set()
     for number, (pos, h1, h2) in enumerate(instructions):
-        after[pos] = [instructions[number + 1][0]] if pos not in stops and number + 1 < len(instructions) else []
-        after[pos] += [targets[pos]] if pos in targets else []
+        following = instructions[number + 1][0] if number + 1 < len(instructions) else len(data)
+        after[pos] = [following] if pos not in stops else []
+        after[pos] += [targets[pos]] if pos in targets else _table(data, pos, h1, h2, following)
         if conditional:
             conditional -= 1
             optional.add(pos)
@@ -317,19 +338,32 @@ def _at_calls(instructions: list, targets: dict[int, int], stops: set[int], data
     code = {pos: (h1, h2) for pos, h1, h2 in instructions}
     order = list(code)
     reached = {pos for following in after.values() for pos in following}
-    states: dict[int, dict] = {pos: {} for pos in order if pos not in reached or pos == order[0]}
-    queue = list(states)
+    states: dict[int, list[dict]] = {}
+    joined: set[int] = set()  # where there were too many paths
+    queue: list[tuple[int, dict]] = []
+
+    def reach(pos: int, state: dict) -> None:
+        known = states.setdefault(pos, [])
+        if state in known:
+            return
+        if pos in joined or len(known) == _PATHS:
+            joined.add(pos)
+            state = {k: v for k, v in state.items() if all(k in old and old[k] == v for old in known)}
+            if known == [state]:
+                return
+            known.clear()
+        known.append(state)
+        queue.append((pos, state))
+
+    for pos in order:
+        if pos not in reached or pos == order[0]:
+            reach(pos, {})
     while queue:
-        pos = queue.pop()
-        state = _constants_after(states[pos], data, pos, *code[pos], pos in optional)
+        pos, state = queue.pop()
+        new = _constants_after(state, data, pos, *code[pos], pos in optional)
         for following in after[pos]:
-            if following not in code:
-                continue
-            old = states.get(following)
-            new = state if old is None else {k: v for k, v in old.items() if state.get(k) == v}
-            if new != old:
-                states[following] = new
-                queue.append(following)
+            if following in code:
+                reach(following, new)
     return {pos: states[pos] for pos in sites if pos in states}
 
 
@@ -383,7 +417,7 @@ def _constants_after(before: dict, data: bytes, pos: int, h1: int, h2: int | Non
 def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, constants: set[int], sites: dict) -> bool:
     """Record what the code does; returns whether it can run past its end.
 
-    branch may add positions of interest to sites; they get the constants known there.
+    branch may add positions of interest to sites; they get the constants known there, for each path.
     """
     labels: set[int] = set()
     instructions, targets = [], {}  # instructions; where direct branches go
@@ -472,7 +506,7 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, consta
                     grow(h2 & 0xFF)
                 elif h1 & 0xFFA0 == 0xED20:  # vpush
                     grow(4 * (h2 & 0xFE))
-            code.saves_fpu |= h1 & 0xFE00 == 0xEC00 and h2 == 0x8A10
+            code.fpu |= h1 & 0xEC00 == 0xEC00 and h2 & 0x0E00 == 0x0A00
             immediate = h1 & 0xF800 == 0xF000 and not h2 & 0x8000
             if (immediate or h1 & 0xFE00 == 0xEA00) and h2 >> 8 & 0xF == 13:
                 operation = h1 & 0xFBE0
@@ -549,7 +583,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
         begin = sections[section][4] + offset
         return data[begin : data.index(b"\0", begin)].decode("utf-8", "replace")
 
-    result = ObjectFile(linked=kind == 2, hard_float=bool(struct.unpack_from("<I", data, 36)[0] & 0x400))
+    result = ObjectFile(linked=kind == 2)
     symbols, by_section = [], {}
     maps: dict[int, list[tuple[int, bool]]] = {}
     for section in sections:
@@ -642,7 +676,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
             end = address + span if span else following
             code = Code("", "")
             relocs = relocations.get(index, {})
-            sites: dict[int, dict] = {}
+            sites: dict[int, list[dict]] = {}
             creators: dict[int, str] = {}
 
             def branch(pos, distance, is_call, code=code, address=address, end=end, origin=origin,
@@ -666,11 +700,11 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                     names = [_VENEER.sub(r"\1", n) for n in names]
                 (code.calls if is_call else code.jumps).update(names)
                 if result.linked and (creator := next((n for n in names if creates_tasks(n)), None)):
-                    sites[pos], creators[pos] = {}, creator
+                    sites[pos], creators[pos] = [], creator
 
             code.own_labels = any(address < at & ~1 < end for at in labels.get(index, ()))
             code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch, constants, sites)
-            created += [(creators[pos], values) for pos, values in sites.items()]
+            created += [(creators[pos], values) for pos, paths in sites.items() for values in paths]
             if code.open_end and (after := next((a for a in range(end, end + 4) if a in groups), None)):
                 code.falls_into = groups[after][0][2]
             names = [e[2] for e in groups[address]]

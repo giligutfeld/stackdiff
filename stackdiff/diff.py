@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from . import StackDiffError
-from .analyze import Analysis, Depth, Finding
+from .analyze import FPU, Analysis, Depth, Finding
 from .config import Config, Entry
 from .library import load
 from .newlib import ASSERT
@@ -84,9 +84,9 @@ def _causes(base: Depth, head: Depth) -> list[Cause]:
         if before.get(key, 0) != after.get(key, 0)
     ]
     causes.sort(key=lambda c: (-c.delta, c.label))
-    for joined in [c for c in causes if c.before is None]:
+    for joined in [c for c in causes if c.before is None and c.label != FPU]:
         for left in causes:
-            if left.after is None and left.before == joined.after:
+            if left.label != FPU and left.after is None and left.before == joined.after:
                 joined.before, joined.replaces = left.before, left.label
                 causes.remove(left)
                 break
@@ -164,8 +164,8 @@ def compare(base_dir, head_dir, config: Config) -> Report:
 
     results = []
     for entry in config.entries:
-        after = head.depth(entry.name, entry.overhead)
-        before = base.depth(entry.name, entry.overhead) if base else None
+        after = head.depth(entry.name, entry.overhead, entry.fpu_overhead)
+        before = base.depth(entry.name, entry.overhead, entry.fpu_overhead) if base else None
         if after is None and before is None:
             raise StackDiffError(f"entry '{entry.name}' not found in the build")
         result = EntryDiff(entry, before, after)

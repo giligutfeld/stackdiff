@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from stackdiff import StackDiffError  # noqa: E402
+from stackdiff.analyze import Analysis  # noqa: E402
 from stackdiff.build import load_build  # noqa: E402
 from stackdiff.ci import parse_ci  # noqa: E402
 from stackdiff.cli import main  # noqa: E402
@@ -674,6 +675,55 @@ class ObjectTests(Case):
                 self.assertIn("# budget = 1024", text)
                 self.assertRegex(summary, r"(?s)worst first:\n  large +\d+ +of +400 +\d+%  over\n.*program: my_assert$")
                 self.assertRegex(summary, r"small +\d\d +of +512")
+
+    def test_init_tells_apart_tasks_whose_creating_calls_were_merged(self):
+        cases = " ".join(f"case {n}: xTaskCreateStatic(t{n}, 0, {100 + 50 * n}, 0, 1, memory[{n}], 0); break;" for n in range(6))
+        tasks = " ".join(f"void t{n}(void *p) {{ for (;;) n += {n + 2}; }}" for n in range(6))
+        head = self.compile("h", a=f"""volatile int n; int memory[6][400]; {tasks}
+            __attribute__((noipa)) void xTaskCreateStatic(void (*f)(void *), const char *name, unsigned depth, void *p,
+                unsigned prio, void *stack, void *tcb) {{ n = (int)f + depth + (int)stack; }}
+            void start(int which) {{ switch (which) {{ {cases} }} n = 1; }} int main(void) {{ start(n); return 0; }}""")
+        subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-nostdlib", "-Wl,-emain", "a.o", "-o", "app.elf"],
+                       cwd=head, check=True)
+        budgets = {e.name: e.budget for e in parse_config(starter(str(head), [])[0]).entries}
+        self.assertEqual([budgets[f"t{n}"] for n in range(6)], [400 + 200 * n for n in range(6)])
+
+    def test_init_counts_fpu_registers_only_where_they_are_used(self):
+        source = """float sinf(float); volatile int n; volatile float x; int memory[3][400];
+            __attribute__((noipa)) void xTaskCreateStatic(void (*f)(void *), const char *name, unsigned depth, void *p,
+                unsigned prio, void *stack, void *tcb) { n = (int)f + depth + (int)stack; }
+            void whole(void *p) { for (;;) n++; } void part(void *p) { for (;;) x *= 3; } void angle(void *p) { for (;;) x = sinf(x); }
+            int main(void) { xTaskCreateStatic(whole, 0, 100, 0, 1, memory[0], 0); xTaskCreateStatic(part, 0, 100, 0, 1, memory[1], 0);
+                xTaskCreateStatic(angle, 0, 100, 0, 1, memory[2], 0); return 0; }"""
+        for abi, needs in ("hard", {"whole": 80, "part": 216}), ("soft", {"whole": 80}):
+            with self.subTest(abi):
+                extra = f"-mfloat-abi={abi}", *(["-mfpu=fpv4-sp-d16"] if abi == "hard" else [])
+                head = self.compile(abi, extra=extra, a=source)
+                subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", *extra, "-nostartfiles", "-specs=nosys.specs",
+                                "-Wl,-emain", "a.o", "-lm", "-o", "app.elf"], cwd=head, check=True, capture_output=True)
+                text, summary = starter(str(head), [])
+                self.assertEqual({e.name: e.fpu_overhead for e in parse_config(text).entries if e.overhead},
+                                 dict.fromkeys(("whole", "part", "angle"), 136 if abi == "hard" else 0))
+                for name, need in needs.items():
+                    self.assertRegex(summary, rf"\n  {name} +{need} +of +400 .*%\n")
+                self.assertRegex(summary, r"\n  angle .*  \*\n(?s:.*)\n\* includes __kernel_rem_pio2f,")
+
+    def test_fpu_registers_count_from_the_first_use(self):
+        source = "void out(int); volatile int n; %s void step(void) { out(0); n++; } void task(void) { for (;;) step(); }"
+        floating = "__attribute__((noinline)) void scale(void) { n = n * 1.5f; }"
+        fpu = "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"
+        base = self.compile("b", extra=fpu, a=source % "")
+        head = self.compile("h", extra=fpu, a=(source % floating).replace("n++;", "scale(); n++;"))
+        entry = '[[entry]]\nname = "task"\noverhead = 80\nfpu_overhead = 136\n'
+        report = compare(base, head, parse_config(entry))
+        item = report.entries[0]  # what 'out' does is not known, which the total says already
+        self.assertEqual([(c.label, c.before, c.after, c.location) for c in item.causes if c.delta > 99],
+                         [("FPU registers", None, 136, "scale")])
+        self.assertIn("- +136: `FPU registers` now saved too, because `scale` uses the FPU", markdown(report))
+        self.assertIn("| `FPU registers` | 136 | — | used by `scale` |", markdown(report))
+        for stack, counted in ((0, False), (40, True)):
+            depth = Analysis(load_build(head), parse_config(f"{entry}[assume.step]\nstack = {stack}\n")).depth("task", 80, 136)
+            self.assertEqual("FPU registers" in [s.label for s in depth.chain], counted)
 
     def test_registers_saved_for_variadic_and_struct_arguments_are_counted(self):
         """GCC's own figures leave these registers out."""

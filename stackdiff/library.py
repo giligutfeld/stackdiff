@@ -135,7 +135,7 @@ class Linker:
                 self.sources[function.id], *others = self.exported[function.name]
             unit, obj, code = self.sources[function.id]
             function.library = function.location = function.path = unit.rpartition(":")[0]
-            function.frame = code.pushed + code.realign
+            function.frame, function.fpu = code.pushed + code.realign, code.fpu
             function.unknowns = _reasons(code, function.name)
             if function.id.startswith("external::"):
                 self.build.symbols.setdefault(function.name, []).append(Symbol("global", function))

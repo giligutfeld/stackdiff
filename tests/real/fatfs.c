@@ -15,7 +15,7 @@ DWORD get_fattime(void) { return 0x5a210000; }
 void t_mount(void) {
   static const uint8_t boot[] = {0xeb,0xfe,0x90,'M','S','D','O','S','5','.','0',0,2,1,1,0,1,64,0,0,1,0xf8,1,0,1,0,1,0,0,0,0,0,0,0,0,0,0x80,0,0x29,1,2,3,4,
     'N','O',' ','N','A','M','E',' ',' ',' ',' ','F','A','T','1','2',' ',' ',' '};
-  memcpy(disk[0], boot, sizeof boot); disk[0][510] = 0x55; disk[0][511] = 0xaa; memcpy(disk[1], "\xf8\xff\xff", 3);
+  memset(disk, 0, sizeof disk); memcpy(disk[0], boot, sizeof boot); disk[0][510] = 0x55; disk[0][511] = 0xaa; memcpy(disk[1], "\xf8\xff\xff", 3);
   check(!f_mount(&fs, "", 1)); }
 void t_open(void) { check(!f_open(&file, "A.TXT", FA_CREATE_ALWAYS | FA_WRITE | FA_READ)); }
 void t_write(void) { memset(big, 'x', 1500); check(!f_write(&file, big, 1500, &n) && n == 1500); }

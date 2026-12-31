@@ -80,6 +80,8 @@ class Function:
     scope: str = ""  # the file, with enough folders to tell it from others in this build
     total: int | None = None  # user-supplied depth that replaces the analysis
     library: str = ""  # library file this was measured from
+    fpu: bool | None = None  # whether its machine code uses the FPU; None when that was not seen
+    replaced: list[Edge] = field(default_factory=list)  # calls that total stands for
 
     @property
     def file(self) -> str:
@@ -295,6 +297,7 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                     function.unknowns.add(Unknown("assembly", label, "SP set from a register"))
             if code:
                 function.frame += code.realign
+                function.fpu = code.fpu
             if obj is None:
                 function.unknowns.add(Unknown("unverified", "build", "no object file to check for assembly"))
             if code and code.runs_on:
