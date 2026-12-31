@@ -79,7 +79,7 @@ stackdiff said, although it reported nothing unknown. Tables, methods and comman
 | The same code as FreeRTOS tasks, on 4 ports | 1,016 tasks | 960 | 0 |
 | Zephyr threads in 13 applications | 84 threads | 47 | 0 |
 | Random programs | 400 programs | 400 ¹ | 0 |
-| Targets of function pointers in random programs | 4,200 builds | 815 | 0 |
+| Targets of function pointers in random programs | 4,200 builds | 773 | 0 |
 
 ¹ 225 of them only after an unknown was answered by hand, such as the depth of a recursion. The real code has such answers too.
 

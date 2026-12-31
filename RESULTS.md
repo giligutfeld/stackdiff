@@ -15,21 +15,21 @@ not used.
 | Check | Programs or cases | Complete | Wrong |
 |---|--:|--:|--:|
 | `tests/fuzz.py 400 5000`: stack use of random call graphs, structs, tail calls, assembly, recursion | 400 programs | 400 ¹ | 0 |
-| `tests/callbacks_check.py 150 9000`: targets of function pointers, 4 cores × 7 optimisation levels | 4,200 builds | 815 | 0 |
-| `tests/tasks_check.py 150 1000`: task stack sizes behind random wrappers | 15,456 sizes | 12,557 | 0 |
+| `tests/callbacks_check.py 150 9000`: targets of function pointers, 4 cores × 7 optimisation levels | 4,200 builds | 773 | 0 |
+| `tests/tasks_check.py 150 1000`: task stack sizes behind random wrappers | 15,456 sizes | 12,585 | 0 |
 | `tests/library_check.py`: newlib and newlib-nano functions | 695 measurements | 672 | 0 |
 
 ¹ 225 of them after answering an unknown, as a user would, for example with the depth of a recursion.
 
 - Callbacks: QEMU logs the registers at every call through a pointer. In the 4,200 builds, 18,128 functions make
-  such calls. stackdiff proved the targets of 8,955; no call went anywhere else. In 8,504 of them every proven target
-  was really called, so the sets are also tight. The other 9,173 were reported as unknown.
+  such calls. stackdiff proved the targets of 8,799; no call went anywhere else. In 8,406 of them every proven target
+  was really called, so the sets are also tight. The other 9,329 were reported as unknown.
 - To see whether this check can fail, parts of the analysis were disabled on purpose. Each time it reported errors:
   reading writable memory as if it were constant (100 errors in 25 programs), assuming that all callers are known (6), and
   ignoring that a stack address was passed on (44).
 - Task sizes: here "complete" means that a size was found and "wrong" that it differs from the source. In 2,160
-  cases only the running program knows the size or the task, and all of them were left open. The other 739 were not found,
-  710 of them in LTO builds.
+  cases only the running program knows the size or the task, and all of them were left open. The other 711 were not found,
+  678 of them in LTO builds.
 
 ### Open-source code in QEMU
 
