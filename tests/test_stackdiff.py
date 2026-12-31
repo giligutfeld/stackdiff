@@ -621,7 +621,7 @@ class ObjectTests(Case):
             void hook(void) { n = 3; } f *const volatile hooks[] = { hook };
             __attribute__((section(".text.tick_isr2"))) void own(void) { started = hook; }
             __attribute__((section(".first"), used)) f *const table[20] = { (f *)0x20001000, reset, reset, reset, tick_isr };
-            int main(void) { started = worker; hooks[0](); own(); return 0; }"""
+            int main(void) { started = worker; hooks[n](); own(); return 0; }"""
         script = "SECTIONS { .text 0x8000000 : { KEEP(*(.first)) *(.text*) *(.rodata*) } .data 0x20000000 : { *(.data* .bss* COMMON) } }"
         for name, flags in (("plain", []), ("lto", ["-flto"])):
             with self.subTest(name):
@@ -817,6 +817,153 @@ class ObjectTests(Case):
         head = self.compile("t", a="int g(int x); int main(void) { volatile char b[96]; b[0] = 1; return g(1); }",
                             b="int g(int x) { volatile char b[200]; b[0] = x; return b[0]; }")
         self.assertEqual(self.entry(head).head.bytes, 200)
+
+    def link(self, name, level="-Os", extra=(), cpu="cortex-m4", **sources):
+        """A build with its linked image app.elf."""
+        head = self.compile(name, cpu, level=level, extra=extra, **sources)
+        subprocess.run(["arm-none-eabi-gcc", f"-mcpu={cpu}", "-mthumb", *extra, "-nostdlib", "-Wl,-emain",
+                        *(f"{file}.o" for file in sources), "-o", "app.elf"], cwd=head, check=True, capture_output=True)
+        return head
+
+    def callbacks(self, name, source, **more):
+        """What main needs, the kinds of unknowns below it, and what is reached through pointers."""
+        head = self.link(name, a="#define N __attribute__((noipa))\nvolatile int n;\n" + source, **more)
+        depth = self.entry(head, config='libraries = ["app.elf"]\n' + MAIN).head
+        return depth.bytes, self.kinds(depth), {s.label for s in depth.chain}
+
+    def test_a_callback_is_followed_only_when_the_image_proves_it(self):
+        bodies = """N int small(int c) { return n = c; } N int large(int c) { volatile char b[200]; b[n] = c; return b[0]; }
+            typedef int put(int); """
+        proven = {
+            "argument": "N int print(put *p, int c) { return p(c) + 1; } int main(void) { return print(small, 1) + print(large, 2); }",
+            "handed on": """N int digit(put *p, int c) { return p(c) + 1; } N int print(int c, put *p) { return digit(p, c) + 1; }
+                int main(void) { return print(1, small) + print(2, large); }""",
+            "on the stack": """N int print(int a, int b, int c, int d, put *p) { return p(a + b + c + d) + 1; }
+                int main(void) { return print(1, 2, 3, 4, small) + print(1, 2, 3, 4, large); }""",
+            "constant driver": """struct driver { int id; put *out; } const uart = { 7, large };
+                N int print(const struct driver *d, int c) { return d->out(c) + d->id; } int main(void) { return print(&uart, 1) + 1; }""",
+        }
+        for name, source in proven.items():
+            with self.subTest(name):
+                bytes_, kinds, chain = self.callbacks(name.replace(" ", "_"), bodies + source)
+                self.assertEqual(kinds, set())
+                self.assertIn("large", chain)
+                self.assertGreater(bytes_, 200)
+        open_ = {
+            "in RAM": "put *hook = large; N int print(int c) { return hook(c) + 1; } int main(void) { return print(1) + 1; }",
+            "also called through a table": """N int print(put *p, int c) { return p(c) + 1; } int (*const volatile table[])(put *, int) = { print };
+                int main(void) { return print(small, 1) + table[n](large, 1); }""",
+            "chosen at run time": """put *const table[] = { small, large }; N int print(put *p, int c) { return p(c) + 1; }
+                int main(void) { return print(table[n], 1) + 1; }""",
+        }
+        for name, source in open_.items():
+            with self.subTest(name):
+                self.assertEqual(self.callbacks(name.replace(" ", "_"), bodies + source)[1], {"indirect"})
+
+    def test_targets_from_the_config_replace_those_of_the_image(self):
+        head = self.link("h", a="""volatile int n; __attribute__((noipa)) int small(int c) { return n = c; }
+            __attribute__((noipa)) int large(int c) { volatile char b[200]; b[n] = c; return b[0]; }
+            __attribute__((noipa)) int print(int (*p)(int), int c) { return p(c) + 1; } int main(void) { return print(large, 2) + 1; }""")
+        config = f'libraries = ["app.elf"]\n{MAIN}'
+        self.assertEqual(self.entry(head, config=config).head.bytes, 8 + 8 + 200)
+        self.assertEqual(self.entry(head, config=config + '[assume.print]\ncalls = ["small"]\n').head.bytes, 8 + 8)
+
+    def test_task_sizes_are_found_behind_wrappers(self):
+        source = """typedef void fn(void *); typedef struct { const char *name; fn *entry; int priority; unsigned instances, words; } def_t;
+            volatile unsigned n; int memory[400];
+            __attribute__((noipa)) int xTaskCreate(fn *f, const char *name, unsigned short words, void *p, unsigned priority, void **handle)
+            { n = (unsigned)f + words; return 1; }
+            __attribute__((noinline)) void *osThreadCreate(const def_t *d, void *p)
+            { void *handle; return xTaskCreate(d->entry, d->name, d->words, p, d->priority, &handle) == 1 ? handle : 0; }
+            __attribute__((noinline)) int spawn(int priority, unsigned bytes, fn *f)
+            { return xTaskCreate(f, "", bytes / 4, 0, priority, 0) + 1; }
+            void blink(void *p) { for (;;) n++; } void radio(void *p) { for (;;) n += 2; } void log_(void *p) { for (;;) n += 3; }
+            const def_t blink_def = { "blink", blink, 3, 0, 128 }, radio_def = { "radio", radio, 3, 0, 300 };
+            int main(void) { osThreadCreate(&blink_def, 0); osThreadCreate(&radio_def, 0); return spawn(2, 2048, log_) + 1; }"""
+        for level in "-O0", "-Os", "-O2":
+            with self.subTest(level):
+                head = self.link("w" + level, level, a=source)
+                stacks = self.stacks(head, starter(str(head), [])[0])
+                self.assertEqual({name: stacks[name][0] for name in ("blink", "radio", "log_")},
+                                 {"blink": 512, "radio": 1200, "log_": 2048})
+
+    def test_a_size_is_not_given_to_a_task_of_the_same_name(self):
+        one = """static __attribute__((used)) void task(void *p) { volatile char b[%d]; for (;;) b[0]++; } int xTaskCreate(void *, const char *, unsigned);
+            __attribute__((noinline)) int start%d(void) { return xTaskCreate(task, "", %d) + 1; }"""
+        head = self.link("h", a=one % (8, 1, 100), b=one % (300, 2, 200), c="""volatile int n; int start1(void), start2(void);
+            __attribute__((noipa)) int xTaskCreate(void *f, const char *name, unsigned words) { return n = (int)f + words; }
+            int main(void) { return start1() + start2(); }""")
+        stacks = self.stacks(head, starter(str(head), [])[0])
+        self.assertEqual({name: budget for name, (budget, _) in stacks.items() if "task" in name},
+                         {"a.c:task": 400, "b.c:task": 800})
+
+    def test_a_weak_default_gives_way_to_the_definition_in_the_image(self):
+        library = self.root / "lib.s"
+        library.write_text(".syntax unified\n.thumb\n.text\n.global hook\n.thumb_func\n.type hook,%function\nhook: push {r0-r7,lr}\n"
+                           " sub sp, #92\n add sp, #92\n pop {r0-r7,pc}\n.size hook,.-hook\n")
+        head = self.compile("h", a="__attribute__((weak, noipa)) void hook(void) {} int main(void) { hook(); return 1; }")
+        subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-nostdlib", "-Wl,-emain", "a.o", str(library), "-o", "app.elf"],
+                       cwd=head, check=True)
+        self.assertEqual(self.entry(head).head.bytes, 8)
+        depth = self.entry(head, config='libraries = ["app.elf"]\n' + MAIN).head
+        self.assertEqual((depth.bytes, self.kinds(depth)), (8 + 36 + 92, set()))
+
+    def test_vector_instructions_are_not_mistaken_for_calls(self):
+        source = """void scale(float *restrict a, const float *restrict b, int n) { for (int i = 0; i < n; i++) a[i] = a[i] * b[i] + 1; }
+            int main(void) { static float a[64], b[64]; scale(a, b, 64); return a[3]; }"""
+        head = self.link("h", "-O3", ("-mfloat-abi=hard",), "cortex-m55", a=source)
+        depth = self.entry(head, config='libraries = ["app.elf"]\n' + MAIN).head
+        self.assertEqual(self.kinds(depth), set())
+
+    def test_a_size_given_for_unknown_code_may_include_the_fpu(self):
+        fpu = "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"
+        entry = '[[entry]]\nname = "task"\noverhead = 80\nfpu_overhead = 136\n[assume.%s]\nstack = %d\n'
+        head = self.compile("h", extra=fpu, a="""extern void (*hook)(void); __attribute__((noipa)) void known(void) {}
+            __attribute__((noipa)) void step(void) { hook(); known(); } void task(void) { for (;;) { step(); known(); } }""")
+        for name, stack, counted in ("step", 40, True), ("step", 0, False), ("known", 40, False):
+            with self.subTest(name=name, stack=stack):
+                depth = Analysis(load_build(head), parse_config(entry % (name, stack))).depth("task", 80, 136)
+                self.assertEqual("FPU registers" in [s.label for s in depth.chain], counted)
+
+    def test_init_prepares_for_the_first_use_of_the_fpu(self):
+        fpu = "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"
+        for extra, expected in (fpu, True), (("-mfloat-abi=soft",), False):
+            with self.subTest(expected):
+                head = self.link(f"h{expected}", extra=extra, a="""volatile int n; __attribute__((noipa)) void xTaskCreate(void *f, char *s, int d) { n = d; }
+                    void job(void *p) { for (;;) n++; } int main(void) { xTaskCreate(job, 0, n); return 0; }""")
+                self.assertEqual("\nfpu_overhead = 136" in starter(str(head), [])[0], expected)
+
+    def test_init_writes_a_name_once(self):
+        header = """static __attribute__((noinline, used)) void helper(int x) { volatile char b[%d]; b[0] = x; }
+            static __attribute__((noinline, used)) void my_assert(int x) { for (;;) helper(x); }"""
+        head = self.root / "h"
+        head.mkdir()
+        (head / "shared.h").write_text(header % 8)
+        for name in "a", "b":
+            calls = "".join(f"void {name}{n}(int x) {{ if (x > {n}) my_assert(x); }}" for n in range(4))
+            (head / f"{name}.c").write_text(f'#include "shared.h"\n{calls}static __attribute__((used)) void unused(void) {{}}')
+            subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-Os", "-c", "-fstack-usage", "-fcallgraph-info=su",
+                            f"{name}.c"], cwd=head, check=True)
+        text = starter(str(head), [])[0]
+        parse_config(text)
+        parse_config(text.replace("# [assume", "[assume").replace("# stack = 0", "stack = 0"))
+
+    def test_different_causes_of_fpu_registers_are_told_apart(self):
+        source = """volatile float x; volatile int n; __attribute__((noipa)) void one(void) { %s; } __attribute__((noipa)) void two(void) { %s; }
+            void first(void) { for (;;) one(); } void second(void) { for (;;) two(); }"""
+        fpu = "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"
+        base, head = (self.compile(name, extra=fpu, a=source % (body, body)) for name, body in (("b", "n++"), ("h", "x *= 3")))
+        config = "".join(f'[[entry]]\nname = "{name}"\noverhead = 80\nfpu_overhead = 136\n' for name in ("first", "second"))
+        text = markdown(compare(base, head, parse_config(config)))
+        self.assertIn("because `one` uses the FPU", text)
+        self.assertIn("because `two` uses the FPU", text)
+
+    def test_debug_information_alone_is_not_an_image(self):
+        head = self.link("h", extra=("-g",), a="int main(void) { return 1; }")
+        subprocess.run(["arm-none-eabi-objcopy", "--only-keep-debug", "app.elf", "app.debug"], cwd=head, check=True)
+        with self.assertRaisesRegex(StackDiffError, "only debug information"):
+            compare(None, head, parse_config('libraries = ["app.debug"]\n' + MAIN))
+        self.assertIn('libraries = ["app.elf"]', starter(str(head), [])[0])
 
 
 if __name__ == "__main__":

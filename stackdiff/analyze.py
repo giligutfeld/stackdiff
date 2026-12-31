@@ -4,11 +4,13 @@ from dataclasses import dataclass, field, replace
 
 from .build import Build, Edge, Function, Unknown
 from .config import MEASURED, Config
+from .library import IMAGE_CALL
 from .newlib import AT_MOST_ONCE
 
 _SEARCH_LIMIT = 20_000
 _ROUND_LIMIT = 1_000
 OVERHEAD = "interrupt or task switch"
+_UNSEEN = "indirect", "external"  # unknowns that stand for code which may do anything
 FPU = "FPU registers"  # step of a chain; its location is the function that uses them
 
 
@@ -62,6 +64,7 @@ def apply_assumptions(build: Build, config: Config, newer: Build | None = None) 
         for function in functions:
             if fact.stack is not None:
                 function.total = fact.stack
+                function.opaque = any(u.kind in _UNSEEN for u in function.unknowns)
                 function.replaced, function.edges, function.unknowns = function.edges, [], set()
             if fact.frame == MEASURED:
                 # Nothing was measured if SP comes from a register or execution runs past the end.
@@ -76,6 +79,7 @@ def apply_assumptions(build: Build, config: Config, newer: Build | None = None) 
             # A pattern's answer about pointers is for the functions that call through one.
             if fact.calls is not None and (not pattern or any(u.kind == "indirect" for u in function.unknowns)):
                 function.unknowns = {u for u in function.unknowns if u.kind != "indirect"}
+                function.edges = [e for e in function.edges if e.site != IMAGE_CALL]
                 for callee in fact.calls:
                     targets = build.find(callee) or (
                         [f for f in build.match(callee) if f is not function] if "*" in callee else [])
@@ -263,18 +267,24 @@ class Analysis:
         return best
 
     def fpu_user(self, roots: list[str]) -> Function | None:
-        """The nearest function that uses the FPU, or may do so for all we know. Unknown callees are not counted."""
-        queue, seen = list(roots), set(roots)
-        for identity in queue:
+        """The nearest function that uses the FPU, or may do so for all we know.
+
+        Unknown callees do not count, as they show in the result, unless the config gives a size that covers them.
+        """
+        queue = [(root, False) for root in roots]
+        seen = set(queue)
+        for identity, covered in queue:
             function = self.build.functions[identity]
             if function.total == 0:  # left out by the config
                 continue
-            if function.fpu or function.fpu is None and not function.unknowns:
+            covered |= function.total is not None
+            unseen = function.opaque or any(u.kind in _UNSEEN for u in function.unknowns)
+            if function.fpu or function.fpu is None and not function.unknowns or covered and unseen:
                 return function
             for edge in function.edges + function.replaced:
-                if edge.target not in seen:
-                    seen.add(edge.target)
-                    queue.append(edge.target)
+                if (place := (edge.target, covered)) not in seen:
+                    seen.add(place)
+                    queue.append(place)
         return None
 
     def depth(self, name: str, overhead: int = 0, fpu_overhead: int = 0) -> Depth | None:

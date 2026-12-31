@@ -5,6 +5,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Container
 
 from . import StackDiffError
 from .ci import INDIRECT, StackUsage, parse_ci
@@ -82,6 +83,7 @@ class Function:
     library: str = ""  # library file this was measured from
     fpu: bool | None = None  # whether its machine code uses the FPU; None when that was not seen
     replaced: list[Edge] = field(default_factory=list)  # calls that total stands for
+    opaque: bool = False  # ... which includes some to functions that are not known
 
     @property
     def file(self) -> str:
@@ -119,6 +121,7 @@ class Build:
     passed: set[str] = field(default_factory=set)  # ... in code, not only in tables
     vectors: set[str] = field(default_factory=set)  # the part of them in an interrupt vector table
     endless: set[str] = field(default_factory=set)  # ids of functions that never return
+    replaced: set[str] = field(default_factory=set)  # names whose definitions here give way to one in the image
     linker: object = None  # library.Linker, when libraries were given
 
     def find(self, name: str) -> list[Function]:
@@ -199,7 +202,8 @@ def _define_leftovers(obj, names, orphans, unit, define, pending) -> None:
 _PROBES = {"CompilerIdC", "CompilerIdCXX", "CMakeTmp", "CMakeScratch"}
 
 
-def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
+def load_build(root: str | Path, exclude: list[str] | None = None, strong: Container[str] = ()) -> Build:
+    """strong: what the linked image defines with a name that weak definitions give way to."""
     root = Path(root)
     if not root.is_dir():
         raise StackDiffError(f"build directory not found: {root}")
@@ -335,6 +339,8 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
                      if n not in symbols and not defined & {n, *obj.aliases[n]}]
             _define_leftovers(obj, names, orphans, image, define, pending)
 
+    replaced = {name for name, found in symbols.items() if name in strong and all(s.binding == "weak" for s in found)}
+
     def resolve(name: str, unit: str) -> tuple[list[Function], bool]:
         here = local.get((unit, name), [])
         if found := _bound(here, "local") or _bound(here, "global"):
@@ -343,6 +349,8 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
         strong = _bound(everywhere, "global")
         if here and here[0].binding is None:
             return _bound(here, None) + strong, bool(strong)
+        if everywhere and name in replaced:
+            return [], False
         if chosen := _preferred(everywhere):
             return chosen, False
         # Without object files a weak definition looks exactly like a static one.
@@ -422,4 +430,4 @@ def load_build(root: str | Path, exclude: list[str] | None = None) -> Build:
         )
     _shorten_paths(functions)
     _separate_files(functions)
-    return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files), taken, passed, vectors, endless)
+    return Build(functions, symbols, warnings, compilers, unmatched < len(ci_files), taken, passed, vectors, endless, replaced)

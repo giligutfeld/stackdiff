@@ -251,7 +251,7 @@ class Walk:
             for number, (pos, h1, h2) in enumerate(instructions):
                 following = positions[number + 1]
                 self.code[pos] = h1, h2
-                targets = [branches[pos]] if pos in branches else table(data, pos, h1, h2, following)
+                targets = [branches[pos]] if pos in branches else table(data, pos, h1, h2, positions[number + 1 : number + 3], section.address)
                 self.after[pos] = following, targets
                 size = section.helpers.get(calls.get(pos))
                 if size:
@@ -317,7 +317,7 @@ class Walk:
             if number == 0:
                 entry = {n: ("arg", n) for n in range(4)} | {SP: ("stack", 0), LR: ("return",)}
                 reach((pos, ()), entry | {_SLOT + 4 * n: ("arg", 4 + n) for n in range(ARGUMENTS - 4)})
-            elif pos not in reached:
+            elif pos not in reached and self.code[pos][0] != 0xBF00:  # padding before a table
                 reach((pos, ()), {SP: ("stack", -(pos + 1) << 20)})
         while queue:
             (pos, skips), state = queue.pop()
@@ -448,10 +448,12 @@ class Image:
     def __init__(self, entry: int):
         self.entry = entry & ~1
         self.sections: list[Section] = []
+        self.labels: dict[int, list[str]] = {}  # by address
         self.functions: dict[int, tuple[Section, int, int]] = {}  # by address: section, start and end in it
         self.branches: list[tuple[int, int, int]] = []  # direct calls and jumps: to where, from which function and position
         self.pieces: set[int] = set()  # cold parts split off from functions
         self.constants: set[int] = set()  # what registers are seen to hold
+        self.hidden = False  # it makes addresses in ways that are not seen
         self._walks: dict[int, Walk | None] = {}
         self._clobbered: dict[int, set[int]] = {}
 
@@ -519,11 +521,14 @@ class Image:
         parts = [self.functions[part] for part, parent in self.cold.items() if parent == address]
         return Walk(self, section, [tuple(own), *(part[1:] for part in parts if part[0] is section)], limit, trusting)
 
-    def targets(self, address: int) -> set[int] | None:
-        """Everything that the pointer calls of this function can reach; None when that is not certain."""
-        if (walk := self._walk(address)) is None:
+    def targets(self, address: int) -> dict[int, bool] | None:
+        """Everything that the pointer calls of this function can reach; None when that is not certain.
+
+        The value says whether every such call comes after the function has given back its own frame.
+        """
+        if self.hidden or (walk := self._walk(address)) is None:
             return None
-        found = set()
+        found: dict[int, bool] = {}
         for pos, (h1, h2) in walk.code.items():
             if h2 is not None and h1 & 0xFE50 == 0xE810 and h2 & 0x8000 and h1 & 0xF != SP:
                 return None
@@ -536,13 +541,14 @@ class Image:
                     continue
                 if (reached := self._resolve(address, value, frozenset())) is None:
                     return None
-                found |= reached
+                last = not h1 & 0x80 and state[SP] == ("stack", 0)
+                for target in reached - {0}:  # calling a null pointer would be a crash
+                    if not target & 1 or target - 1 not in self.functions:
+                        return None
+                    found[target - 1] = last and found.get(target - 1, True)
             if not states:
                 return None
-        found.discard(0)  # calling it would be a crash
-        if any(not target & 1 or target - 1 not in self.functions for target in found):
-            return None
-        return {target - 1 for target in found}
+        return found
 
     def multiplied(self, address: int, number: int, seen: frozenset = frozenset()) -> bool:
         """Whether a function multiplies an argument by 4, as it must with a size in words."""
@@ -619,7 +625,7 @@ class Image:
         if address not in self.callers or address in self.loose:
             return False
         pointer = address | 1
-        if pointer in self.constants:
+        if {pointer, address} & self.constants:
             return False
         low, high = pointer & 0xFFFF, pointer.to_bytes(4, "little")
         halves = [(0xF240 | low >> 1 & 0x400 | low >> 12).to_bytes(2, "little")

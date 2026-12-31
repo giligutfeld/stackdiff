@@ -11,9 +11,10 @@ from . import StackDiffError
 from .analyze import Analysis, Finding
 from .build import Function
 from .config import IMAGE, Assumption, Config, Entry
+from .elf import has_code
 from .library import load
 from .newlib import ASSERT, LARGE_ANGLES
-from .stacks import EXCEPTION, images, task_stacks
+from .stacks import EXCEPTION, task_stacks
 
 _UNKNOWNS = 25
 _SITES = 40  # pointer calls one answer can sensibly cover
@@ -48,8 +49,8 @@ def _linked_images(root: Path) -> list[Path]:
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         with path.open("rb") as file:
             start = file.read(20)
-        if start[:6] == b"\x7fELF\x01\x01" and start[16:20] == b"\x02\x00\x28\x00":
-            found.setdefault(hashlib.sha256(path.read_bytes()).digest(), path)
+        if start[:6] == b"\x7fELF\x01\x01" and start[16:20] == b"\x02\x00\x28\x00" and has_code(data := path.read_bytes()):
+            found.setdefault(hashlib.sha256(data).digest(), path)
     # Zephyr links more than once: zephyr_pre0.elf is not the final image.
     names = {path.with_suffix("") for path in found.values()}
     return [p for p in found.values()
@@ -124,11 +125,11 @@ class _Survey:
         config.assume = {name: Assumption(stack=0) for name in self.asserts}
         self.analysis = analysis = Analysis(build, config)
         if own := [_name(analysis, f) for _, f in _failures(analysis) if "assert" in f.name.lower()]:
-            self.asserts += own
+            self.asserts += dict.fromkeys(own)
             config.assume = {name: Assumption(stack=0) for name in self.asserts}
             self.analysis = analysis = Analysis(build, config)
         roots = analysis.roots()
-        self.linked = images(build)
+        self.linked = list(build.linker.images.values()) if build.linker else []
         # The table itself can come from assembly or a library; the linked image shows it either way.
         handlers = {name for obj in self.linked for name in obj.vectors}
         build.vectors.update(f.id for f in roots if f.name in handlers and f.binding != "local")
@@ -187,8 +188,12 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     survey = _Survey(root, libraries)
     config, build, analysis, roots, tasks, group = (
         survey.config, survey.build, survey.analysis, survey.roots, survey.tasks, survey.group)
-    fpu = any(f.fpu for f in build.functions.values())
+    fpu = any(obj.fpu for obj in survey.linked) or any(f.fpu for f in build.functions.values())
     main_stack = next((obj.main_stack for obj in survey.linked if obj.main_stack), None)
+    named: dict[str, Function] = {}
+    for function in roots:  # copies of an inline function share a name; the deepest comes first
+        named.setdefault(_name(analysis, function), function)
+    roots = list(named.values())
     sizes = Counter(map(group, roots))
     lines = ["# Written by 'stackdiff init'. Every value here is a starting point to review.", ""]
     if libraries:
@@ -218,7 +223,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     complete, previous, listed = 0, None, 0
     usage: list[tuple[str, int, bool, int]] = []
     rare: dict[str, str] = {}
-    for number, function in enumerate(roots):
+    for number, (name, function) in enumerate(named.items()):
         findings = analysis.unknowns([function.id])
         complete += not findings
         for finding in findings:
@@ -231,7 +236,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
             if listed == sizes[previous]:
                 lines += [f"# {listed - _GROUPS[previous][1]} more that need less are listed by 'stackdiff roots'.", ""]
             continue
-        name, need, more = _name(analysis, function), analysis.best[function.id][0], " + ?" if findings else ""
+        need, more = analysis.best[function.id][0], " + ?" if findings else ""
         lines += ["[[entry]]", f"name = {_quoted(name)}"]
         if task := tasks.get(function.id):
             size = task.size
@@ -244,7 +249,7 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
             else:
                 lines += [f"# budget = ?     # {task.source} gets a size that is not a constant; now {need}{more}",
                           f"overhead = {task.overhead}  # the RTOS's own use of this stack, mostly registers saved when the task is preempted"]
-                if fpu:
+                if task.fpu_overhead:
                     lines.append(f"fpu_overhead = {task.fpu_overhead}  # more registers, if something reached from here uses the FPU")
         else:
             lines.append(f"# budget = {main_stack if previous == 0 and main_stack else '?'}     # now {need}{more}")
@@ -256,13 +261,16 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
                 lines.append(f"# fpu_overhead = {EXCEPTION[1]}")
         lines.append("")
 
-    if failures := _failures(analysis):
+    failures = {}
+    for count, function in _failures(analysis):
+        failures.setdefault(_name(analysis, function), (count, function))
+    if failures:
         lines += ["# --- Possible failure handlers. If one only reports an error and stops, stack = 0 leaves it out",
                   "# of every total.", ""]
-    for count, function in failures:
+    for name, (count, function) in failures.items():
         findings = analysis.unknowns([function.id])
         lines += [f"# {count} callers, now {analysis.best[function.id][0]}{' + ?' if findings else ''}",
-                  f"# [assume.{_quoted(_name(analysis, function))}]", "# stack = 0", ""]
+                  f"# [assume.{_quoted(name)}]", "# stack = 0", ""]
 
     for name, angle in LARGE_ANGLES.items():
         if deep := next((f for f in build.find(name) if f.library), None):

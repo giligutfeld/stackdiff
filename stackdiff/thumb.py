@@ -172,11 +172,27 @@ def table_jump(h1: int, h2: int | None) -> bool:
     return h1 == 0xE8DF or (h1 & 0xFF70 == 0xF850 and h2 >> 12 == 15 and h1 & 0xF != 13)
 
 
-def table(data: bytes, pos: int, h1: int, h2: int | None, end: int) -> list[int]:
-    """Where a TBB or TBH goes. The table follows it and ends where code or the first target begins."""
-    if h1 != 0xE8DF or h2 & 0xFFE0 != 0xF000:
+def table(data: bytes, pos: int, h1: int, h2: int | None, following: list[int], origin: int) -> list[int]:
+    """Where a jump through a table goes. The table follows it and ends where code or the first target begins.
+
+    following: positions of the next instructions, of which one can be padding. origin: the address of the data.
+    """
+    if h1 == 0xE8DF and h2 & 0xFFE0 == 0xF000:
+        return offsets(data, pos + 4, 2 if h2 & 0x10 else 1, False, following[0])
+    start = pos + 4 + 3 & ~3
+    if h1 & 0xFFF8 != 0xF850 or h2 & 0xFFF0 != 0xF020 or int.from_bytes(data[pos - 2 : pos], "little") != (
+            0xA000 | (h1 & 7) << 8 | start - (pos + 2 & ~3) >> 2):  # adr
         return []
-    return offsets(data, pos + 4, 2 if h2 & 0x10 else 1, False, end)
+    found, end = [], next((at for at in following if at > start), len(data))
+    while start + 4 * len(found) + 4 <= end:
+        at = start + 4 * len(found)
+        target = int.from_bytes(data[at : at + 4], "little") - origin
+        if not target & 1 or not 0 < target < len(data):
+            return []
+        found.append(target - 1)
+        if target > start:
+            end = min(end, target - 1)
+    return found
 
 
 def offsets(data: bytes, start: int, size: int, negative: bool, end: int) -> list[int]:

@@ -23,6 +23,7 @@ _COLD = re.compile(r"\.cold(\.\d+)?$")
 _VENEER = re.compile(r"^__(.+)_veneer$")
 _LOCAL, _WEAK = 0, 2
 _NOBITS = 8  # a section without contents
+_PURE_CODE = 0x20000000  # a section that cannot be read as data, so ARMv6-M builds addresses from bytes
 
 
 @dataclass
@@ -47,6 +48,8 @@ class Code:
     ends_in_call: bool = False  # ... if this last call returns
     returns: bool = False
     falls_into: str = ""  # symbol that follows an open end
+    relative: bool = False  # makes an address from its own position that is not a constant here
+    near: set[int] = field(default_factory=set)  # addresses it makes from its own position
     calls: set[str] = field(default_factory=set)
     jumps: set[str] = field(default_factory=set)
 
@@ -213,6 +216,12 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, consta
         if pos in labels:
             known.forget()
         if h2 is None:
+            if h1 & 0xF800 == 0xA000:  # adr
+                code.near.add((pos + 4 & ~3) + (h1 & 0xFF) * 4)
+            elif h1 & 0xFF78 == 0x4478 and h1 & 0x87 != 0x87:  # add rN, pc
+                offset = known.values.get(h1 & 7 | h1 >> 4 & 8)
+                code.relative |= offset is None
+                code.near.add(pos + 4 + (offset or 0) & 0xFFFFFFFF)
             if h1 & 0xFE00 == 0xB400:
                 grow(4 * (h1 & 0x1FF).bit_count(), h1 & 0x1FF in (0x8, 0xC, 0xE, 0xF))  # up to and with r3
             elif h1 & 0xFF80 == 0xB080:
@@ -241,6 +250,9 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, consta
                     grow(4 * (h2 & 0xFE))
             code.fpu |= h1 & 0xEC00 == 0xEC00 and h2 & 0x0800 != 0 or h1 & 0xEF00 == 0xEF00  # with MVE and half floats
             immediate = h1 & 0xF800 == 0xF000 and not h2 & 0x8000
+            if immediate and h1 & 0xFBFF in (0xF20F, 0xF2AF):  # adr
+                distance = immediate12(h1, h2)
+                code.near.add((pos + 4 & ~3) + (distance if h1 & 0xF0 == 0 else -distance))
             if (immediate or h1 & 0xFE00 == 0xEA00) and h2 >> 8 & 0xF == 13:
                 operation = h1 & 0xFBE0
                 plain = h2 & 0x70F0 == 0
@@ -316,7 +328,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
 
     result = ObjectFile(linked=kind == 2)
     symbols, by_section = [], {}
-    files, file = {}, ""  # by section, position and name
+    sources, file = {}, ""  # by section, position and name
     maps: dict[int, list[tuple[int, bool]]] = {}
     for section in sections:
         if text(names_index, section[0]) == ".comment":
@@ -343,7 +355,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
             elif info & 0xF == 2 or (info & 0xF == 0 and info >> 4 != _LOCAL and label):
                 by_section.setdefault(index, []).append((value & ~1, length, label, info >> 4))
                 if info >> 4 == _LOCAL:
-                    files[index, value & ~1, label] = file
+                    sources[index, value & ~1, label] = file
 
     relocations: dict[int, dict[int, tuple[int, int]]] = {}
     used: dict[int, set[int]] = {}
@@ -397,6 +409,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
         contents = {number: Section(s[3], data[s[4] : s[4] + s[5]], bool(s[2] & 1), bool(s[2] & 4))
                     for number, s in enumerate(sections) if s[2] & 2 and s[1] != _NOBITS}
         image.sections += contents.values()
+        image.hidden = any(s[2] & _PURE_CODE for s in sections)
     else:
         constants = set()
     creations: list[tuple[str, int, int, int]] = []  # name, address, and from which function and position
@@ -455,6 +468,8 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
             code.own_labels = any(address < at & ~1 < end for at in labels.get(index, ()))
             code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch, constants)
             if result.linked:
+                constants.update(origin + where & 0xFFFFFFFF | 1 for where in code.near)
+                image.hidden |= code.relative
                 image.functions[origin + address] = contents[index], address, min(end, length)
                 if any(_COLD.search(entry[2].partition("@")[0]) for entry in groups[address]):
                     image.pieces.add(origin + address)
@@ -464,6 +479,8 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
             for _, _, name, bind in groups[address]:
                 binding = {_LOCAL: "local", _WEAK: "weak"}.get(bind, "global")
                 result.functions[name] = replace(code, name=name, binding=binding)
+                if binding == "local":
+                    result.files[name] = sources.get((index, address, name.partition("@")[0]), "")
                 result.aliases[name] = [n for n in names if n != name]
 
     if result.linked:
@@ -490,6 +507,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                     return struct.unpack_from("<I", data, section[4] + address - section[3])[0]
             return None
 
+        image.labels = absolute
         result.addresses = {label: address for address, labels in absolute.items() for label in labels}
         result.tasks = find_tasks(image, creations, symbols, named, read)
         result.main_stack = main_stack(symbols)

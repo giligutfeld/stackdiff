@@ -103,7 +103,7 @@ def _facts(item: EntryDiff) -> list[str]:
 def _same_reason(item: EntryDiff) -> tuple:
     """Entry points with equal keys changed for the same reason, whichever way they reach it."""
     return (item.status, tuple(item.problems), item.resized and (item.base_budget, item.budget),
-            tuple((c.label, c.before, c.after, c.replaces) for c in item.causes),
+            tuple((c.label, c.before, c.after, c.replaces, c.label == FPU and c.location) for c in item.causes),
             tuple((f.unknown.kind, f.unknown.function) for f in item.new_unknowns),
             len(item.resolved_unknowns), tuple(f.unknown.function for f in item.moved_unknowns))
 

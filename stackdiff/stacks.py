@@ -15,28 +15,26 @@ class TaskStack:
     fpu_overhead: int
 
 
-def images(build) -> list:
-    """The linked images among the libraries of a build."""
-    exported = build.linker.exported.values() if build.linker else ()
-    return list({id(obj): obj for sources in exported for _, obj, _ in sources if obj.linked}.values())
-
-
 def task_stacks(build) -> dict[str, TaskStack]:
     """By function id."""
     found = {}
-    for obj in images(build):
+    linker = build.linker
+    for unit, obj in linker.images.items() if linker else ():
         limit = 8 * any(code.stack_limit for code in obj.functions.values())  # PSPLIM is saved too
-        by_name: dict[str, list] = {}
-        for name, task in obj.tasks.items():
-            by_name.setdefault(name.partition("@")[0], []).append(task)
-        for name, tasks in by_name.items():
-            creator, source = tasks[0].creator, tasks[0].source
-            size = tasks[0].size if len({t.size for t in tasks}) == 1 else None  # else statics that share a name
+        has_fpu = obj.fpu or any(code.fpu for code in obj.functions.values())
+        for label, task in obj.tasks.items():
+            size, creator = task.size, task.creator
+            if not (functions := linker.at(unit, obj.addresses[label])):
+                # One of several statics, so the size is only certain if all are tasks that have it.
+                name = label.partition("@")[0]
+                functions = [s.function for s in build.symbols.get(name, [])]
+                sizes = {obj.tasks[n].size if n in obj.tasks else None for n in obj.functions if n.partition("@")[0] == name}
+                size = size if sizes == {size} else None
             overhead, fpu = EXCEPTION
             if creator.context:
                 overhead, fpu = overhead + _SWITCH[0] + limit + _TOP, fpu + _SWITCH[1]
             if wrapper := creator.wrapper and build.find(creator.wrapper):
                 overhead += wrapper[0].frame
-            for symbol in build.symbols.get(name, []):
-                found[symbol.function.id] = TaskStack(size, source, overhead, fpu)
+            for function in functions:
+                found[function.id] = TaskStack(size, task.source, overhead, fpu if has_fpu else 0)
     return found
