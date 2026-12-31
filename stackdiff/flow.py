@@ -478,6 +478,7 @@ class Image:
     def __init__(self, entry: int):
         self.entry = entry & ~1
         self.sections: list[Section] = []
+        self.memory: list[range] = []  # all addresses that the program occupies, with or without contents
         self.labels: dict[int, list[str]] = {}  # by address
         self.functions: dict[int, tuple[Section, int, int]] = {}  # by address: section, start and end in it
         self.branches: list[tuple[int, int, int]] = []  # direct calls and jumps: to where, from which function and position
@@ -620,6 +621,12 @@ class Image:
                         return True
         return False
 
+    def fills(self, address: int, number: int) -> bool:
+        """Whether a function sets as many bytes as an argument says."""
+        return any(label.endswith("memset") and "aeabi" not in label and _origin(walk.argument(state, 2)) == argument
+                   for origin, walk, argument in self._handed(address, number) for pos, callee in walk.leaves.items()
+                   for label in self.labels.get(origin + callee, ()) for state in walk.at(pos))
+
     def multiplies(self, address: int, number: int) -> bool:
         """Whether a function multiplies an argument by 4, as it must with a size in words."""
         for _, walk, argument in self._handed(address, number):
@@ -664,7 +671,7 @@ class Image:
             return {base + rest[1] & _MASK for base in bases}
         found = {self.word(base + rest[1] & _MASK) for base in bases if base}
         # A null pointer among others says that there is nothing to read, unless something is there.
-        if None in found or 0 in bases and (not found or self.word(rest[1] & _MASK) is not None):
+        if None in found or 0 in bases and (not found or any(rest[1] & _MASK in part for part in self.memory)):
             return None
         return found
 

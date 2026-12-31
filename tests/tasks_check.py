@@ -40,6 +40,7 @@ extern volatile u32 sink; u32 work(u32); extern void *handle;
 KERNEL = HEADER + """
 volatile u32 sink; void *handle;
 #define N __attribute__((noinline))
+void *memset(void *, int, u32);
 N u32 work(u32 x) { return sink += x; }
 N void *pvPortMalloc(u32 size) { sink = size; return (void *)sink; }
 N int xTaskCreate(fn f, const char *n, u16 d, void *p, u32 q, void **h)
@@ -49,7 +50,7 @@ N void *xTaskCreateStatic(fn f, const char *n, u32 d, void *p, u32 q, u32 *s, vo
 N void *osThreadNew(fn f, void *p, const attr_t *a)
 { sink = (u32)f; sink = (u32)p; if (a) { sink = a->prio; if (a->mem && a->cb) sink = a->cb_size; sink = a->size; } work(1); return (void *)sink; }
 N u32 _tx_thread_create(void *t, const char *n, void (*f)(u32), u32 i, void *s, u32 z, u32 p, u32 q, u32 l, u32 a)
-{ sink = (u32)t; sink = *n; sink = (u32)f; sink = i; sink = (u32)s; sink = z; sink = p; sink = q; sink = l; sink = a; return work(z); }
+{ memset(s, 0xef, z); sink = (u32)t; sink = *n; sink = (u32)f; sink = i; sink = (u32)s; sink = z; sink = p; sink = q; sink = l; sink = a; return work(z); }
 N void *z_impl_k_thread_create(void *t, void *s, u32 z, fn f, void *a, void *b, void *c, int p, u32 o, long long d)
 { sink = (u32)s; sink = z; sink = (u32)f; sink = (u32)a; sink = (u32)b; sink = (u32)c; sink = p; sink = o; sink = d; work(z); return t; }
 /* What projects put around them; stackdiff knows none of these. The first is what STM32CubeMX used for years. */

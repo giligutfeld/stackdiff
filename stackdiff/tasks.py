@@ -158,7 +158,8 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
 
     for target, calls in moved.items():
         # Arguments that never change are gone from a copy, so the others are elsewhere. One of them is the
-        # size if the copy uses it as one, or if every stack that comes with it is that large.
+        # size if the copy uses it as one. A mere multiplication by 4 counts if every stack that comes with it
+        # is that large too.
         creator = calls[0][1]
         if creator.size == _ATTRIBUTES:
             columns = [[attribute(args[entry + n], members[entry + n]) for _, _, entry, args, members in calls]
@@ -167,9 +168,8 @@ def find_tasks(image, creations: list, symbols: list, named: dict[int, list[str]
             columns = [[size and (0 if room(size) else size) for size in (args[max(entry - 1, 0)] for _, _, entry, args, _ in calls)]]
         else:
             columns = [[args[n] and args[n] * creator.unit for *_, args, _ in calls] for n in range(ARGUMENTS)
-                       if creator.unit > 1 and image.allocates(target, n)
-                       or (creator.unit == 1 or image.multiplies(target, n)) and all(
-                           args[n] is None or args[n] * creator.unit in {room(value) for value in args if value} for *_, args, _ in calls)]
+                       if (image.fills(target, n) if creator.unit == 1 else image.allocates(target, n) or image.multiplies(target, n) and all(
+                           args[n] is None or args[n] * creator.unit in {room(value) for value in args if value} for *_, args, _ in calls))]
         if len({entry for _, _, entry, *_ in calls}) > 1:
             columns = []
         columns = [c for c in columns if any(c) and all(s is None or _SURE <= s < _LIMIT and s % 4 == 0 for s in c)]

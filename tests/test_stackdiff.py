@@ -890,8 +890,10 @@ class ObjectTests(Case):
                 __asm(".pushsection .vectors, \\"a\\"\\n.word 0x20001000, large\\n.popsection");
                 N int print(const struct driver *d) { return d->out(1) + 1; } int main(void) { return print(&uart) + print(0); }""",
         }
+        open_["read from writable memory at address 0"] = open_["read through address 0"].replace('\\"a\\"', '\\"aw\\"')
         linking = {"called through its even address": ("-Wl,--section-start=.print=0x40000,--defsym=even=0x40000",),
                    "read through address 0": ("-Wl,--section-start=.vectors=0",),
+                   "read from writable memory at address 0": ("-Wl,--section-start=.vectors=0",),
                    "chosen by setjmp": ("-Wl,-u,setjmp,-u,longjmp", "-lc")}
         for name, source in open_.items():
             with self.subTest(name):
@@ -963,7 +965,7 @@ class ObjectTests(Case):
             "larger buffers": """char s1[512], s2[1024], t1[90], t2[90]; static __attribute__((noinline)) void *xTaskCreateStatic(void *f, const char *name,
                 unsigned words, void *p, unsigned priority, void *stack, void *tcb) { n = words * 4; n = (int)f + (int)p + (int)stack; return tcb; }
                 int main(void) { xTaskCreateStatic(one, 0, 100, (void *)128, 1, s1, t1); xTaskCreateStatic(two, 0, 100, (void *)256, 1, s2, t2); return n; }""",
-            "time slice": """char s1[512], s2[512], t1[90], t2[90]; static __attribute__((noinline)) int _tx_thread_create(void *t, char *name, void *f,
+            "time slice": """char s1[1000], s2[2000], t1[90], t2[90]; static __attribute__((noinline)) int _tx_thread_create(void *t, char *name, void *f,
                 unsigned p, void *stack, unsigned size, unsigned priority, unsigned threshold, unsigned slice, unsigned start)
                 { n = size; n = (int)t + (int)f + p + (int)stack + slice + priority + threshold + start; return 0; }
                 int main(void) { _tx_thread_create(t1, "", one, 1, s1, 512, 9, 9, 1000, 1); _tx_thread_create(t2, "", two, 2, s2, 512, 9, 9, 2000, 1); return n; }""",

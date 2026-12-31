@@ -83,6 +83,9 @@ stackdiff said, although it reported nothing unknown. Tables, methods and comman
 
 ¹ 225 of them only after an unknown was answered by hand, such as the depth of a recursion. The real code has such answers too.
 
+Replaying 2,748 commits of 22 open-source projects showed growth in 171 of them, once from 120 bytes to 16,600
+([all projects](RESULTS.md#histories)).
+
 Real code here means 19 open-source projects such as littlefs, zlib, LZ4, Lua and CMSIS-DSP. None of this ran on
 physical boards.
 
@@ -163,6 +166,8 @@ input. The files in [`examples/`](examples) are for real projects.
   not as a measurement.
 - Task sizes and callbacks are proven for normal programs. Code that changes itself, computes a function's address from
   another one's, or replaces the kernel's create functions with ones that treat their arguments differently can mislead it.
+- A task that is created a second time through a pointer in RAM is judged by the call that can be read, unless both calls
+  share a name or a control block.
 - Tasks created from an array in a loop, and the idle and timer tasks with static allocation, get no size from the image.
 - A `switch` compiled to a jump table is occasionally reported as a function pointer (Cortex-M0 mostly).
 - A jump table written by hand in inline assembly can look like a `switch` and go unreported.

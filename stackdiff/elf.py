@@ -409,6 +409,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
         contents = {number: Section(s[3], data[s[4] : s[4] + s[5]], bool(s[2] & 1), bool(s[2] & 4))
                     for number, s in enumerate(sections) if s[2] & 2 and s[1] != _NOBITS}
         image.sections += contents.values()
+        image.memory += (range(s[3], s[3] + s[5]) for s in sections if s[2] & 2)
         image.hidden = any(s[2] & _PURE_CODE for s in sections)
     else:
         constants = set()
