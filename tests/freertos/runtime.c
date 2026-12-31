@@ -17,7 +17,7 @@ static void Timer(void) {
   static unsigned random = 1;
   random = random * 1103515245 + 12345;
   TIMER[3] = 1;                             // clear
-  TIMER[1] = TIMER[2] = 5 + random / 65536 % longest;
+  TIMER[1] = TIMER[2] = 60 + random / 65536 % longest;  // longer than a switch, or the task never runs
   interrupts++;
   portYIELD();
 }
@@ -34,7 +34,7 @@ static void control(void *unused) {
     unsigned size, unused_bytes = 0;
     hits = failed = 0;
     TaskHandle_t task = create(i, &stack, &size);
-    for (unsigned round = 0; round < 4 || (round < 14 && hits < 300); round++) {
+    for (unsigned round = 0; round < 4 || (round < 28 && hits < 2000); round++) {
       for (unsigned test = 0; test < tasks; test++) {
         if (test != i) {
           all_tests[test]();
@@ -42,7 +42,7 @@ static void control(void *unused) {
         }
         longest = 10 << round % 7;
         go = 1;
-        TIMER[1] = TIMER[2] = longest;
+        TIMER[1] = TIMER[2] = 60 + longest;
         TIMER[0] = 9;
         while (go) vTaskDelay(1);
         TIMER[0] = 0;
