@@ -24,7 +24,7 @@ _GROUPS = (  # title and how many to list
     ("Tasks: address used in code, never return", 40),
     ("Interrupt handlers", 15),
     ("Address used in code: callbacks, and tasks that can return", 15),
-    ("Address used only in tables: mostly callbacks", 5),
+    ("Address used only in tables: mostly callbacks", 15),
     ("Used by nothing here: called from assembly, or unused", 10),
 )
 _ANSWER = {
@@ -101,8 +101,13 @@ def starter(root: str, libraries: list[str]) -> tuple[str, str]:
     analysis = Analysis(build, config)
     linker = analysis.build.linker
     roots = analysis.roots()
+    # The table itself can come from assembly or a library; the linked image shows it either way.
+    handlers = {name for sources in (linker.exported.values() if linker else ())
+                for _, obj, _ in sources if obj.linked for name in obj.vectors}
+    build.vectors.update(f.id for f in roots if f.name in handlers and f.binding != "local")
     if linker and any(obj.linked for sources in linker.exported.values() for _, obj, _ in sources):
         roots = [f for f in roots if f.name in linker.exported or f.name in linker.private] or roots
+    roots += [s.function for s in build.symbols.get("main", []) if s.function not in roots and s.binding == "global"]
     if not roots:
         raise StackDiffError("found no function that nothing calls; list the entry points by hand")
 

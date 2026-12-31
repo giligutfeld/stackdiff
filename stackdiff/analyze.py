@@ -35,10 +35,10 @@ class Depth:
     unknowns: list[Finding] = field(default_factory=list)
 
 
-def apply_assumptions(build: Build, config: Config, older: bool = False) -> tuple[dict[str, int], list[str]]:
+def apply_assumptions(build: Build, config: Config, newer: Build | None = None) -> tuple[dict[str, int], list[str]]:
     """Fold user-supplied facts into the graph; returns recursion limits by id.
 
-    older: callees that are missing were added since, so they cannot be called yet.
+    newer: the build after this one. A callee that only it has cannot be called yet.
     """
     limits, warnings, missing = {}, [], {}
     for name in {*config.assume, *(c for fact in config.assume.values() for c in fact.calls or ())}:
@@ -77,7 +77,7 @@ def apply_assumptions(build: Build, config: Config, older: bool = False) -> tupl
                 for callee in fact.calls:
                     targets = build.find(callee) or (
                         [f for f in build.match(callee) if f is not function] if "*" in callee else [])
-                    if not targets and not older:
+                    if not targets and not (newer and (newer.find(callee) or "*" in callee and newer.match(callee))):
                         function.unknowns.add(Unknown("indirect", function.label, f"'{callee}' from the config is not in this build"))
                         missing[callee] = name
                     function.edges += [Edge(t.id, False, "config") for t in targets]
@@ -126,9 +126,9 @@ def _components(functions: dict[str, Function]) -> list[list[str]]:
 
 
 class Analysis:
-    def __init__(self, build: Build, config: Config, older: bool = False):
+    def __init__(self, build: Build, config: Config, newer: Build | None = None):
         self.build = build
-        self.limits, self.warnings = apply_assumptions(build, config, older)
+        self.limits, self.warnings = apply_assumptions(build, config, newer)
         self.best: dict[str, tuple[int, list[tuple[str, int, bool]]]] = {}
         self.cycles: dict[str, str] = {}
         for group in _components(build.functions):

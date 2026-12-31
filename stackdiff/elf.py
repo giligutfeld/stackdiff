@@ -5,6 +5,7 @@ functions, weak symbols, aliases or tail calls. The object file does, so we
 scan its Thumb code for exactly those facts.
 """
 
+import itertools
 import re
 import struct
 from bisect import bisect_right
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field, replace
 
 _ADDRESS = {2, 3, 26, 43, 44, 47, 48, 96}  # R_ARM_ABS32, REL32, GOT_BREL, (THM_)MOVW/MOVT, GOT_PREL
 _CALL, _JUMPS = 10, {30, 51, 102, 103}  # R_ARM_THM_CALL, R_ARM_THM_JUMP*
+_VECTORS = re.compile(r"^(?!\.text).*(?:vector|isr)", re.I)  # not .text.usart1_isr
 _COLD = re.compile(r"\.cold(\.\d+)?$")
 _VENEER = re.compile(r"^__(.+)_veneer$")
 _LOCAL, _WEAK = 0, 2
@@ -92,7 +94,8 @@ def _cond_branch(h1: int, h2: int) -> int:
 class _Registers:
     """What registers are known to hold, enough to follow how compilers move SP."""
 
-    def __init__(self):
+    def __init__(self, constants: set[int]):
+        self.constants = constants  # every value seen
         self.values: dict[int, int] = {}
         self.table: set[int] = set()  # loaded from a constant table by index: a switch
         self.indexed: set[int] = set()  # address of an entry in such a table
@@ -138,6 +141,7 @@ class _Registers:
                 kind.discard(register)
         if new:
             self.values[new[0]] = new[1] & 0xFFFFFFFF
+            self.constants.add(new[1] & 0xFFFFFFFF)
         for kind, register in gains:
             kind.add(register)
 
@@ -292,7 +296,7 @@ def _repeats(instructions: list, targets: dict[int, int], stops: set[int], point
     return False
 
 
-def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> bool:
+def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch, constants: set[int]) -> bool:
     """Record what the code does; returns whether it can run past its end."""
     labels: set[int] = set()
     instructions, targets = [], {}  # instructions; where direct branches go
@@ -330,7 +334,7 @@ def _scan(code: Code, data: bytes, start: int, end: int, is_data, branch) -> boo
             branch(pos, distance, bool(is_call))
         pos += 2 if h2 is None else 4
 
-    known, open_end, conditional = _Registers(), True, 0
+    known, open_end, conditional = _Registers(constants), True, 0
     saved = _saved_sp(instructions)
 
     def grow(amount: int, spill: bool = False) -> None:
@@ -496,7 +500,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
             result.taken.add(symbols[number][0])
             if any(sections[p][2] & 4 for p in places):
                 result.passed.add(symbols[number][0])
-            if any(re.search("vector|isr", text(names_index, sections[p][0]), re.I) for p in places):
+            if any(_VECTORS.search(text(names_index, sections[p][0])) for p in places):
                 result.vectors.add(symbols[number][0])
 
     labels: dict[int, set[int]] = {}
@@ -521,6 +525,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                 if seen.setdefault(label, (index, address)) != (index, address):
                     duplicates.add(label)
 
+    constants: set[int] = set()
     for index, entries in by_section.items():
         origin = sections[index][3] if result.linked else 0
         base, length = sections[index][4], sections[index][5]
@@ -567,7 +572,7 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                 (code.calls if is_call else code.jumps).update(names)
 
             code.own_labels = any(address < at & ~1 < end for at in labels.get(index, ()))
-            code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch)
+            code.open_end = end > address and _scan(code, body, address, min(end, length), is_data, branch, constants)
             if code.open_end and (after := next((a for a in range(end, end + 4) if a in groups), None)):
                 code.falls_into = groups[after][0][2]
             names = [e[2] for e in groups[address]]
@@ -575,6 +580,24 @@ def parse_object(data: bytes, split_names: bool = False) -> ObjectFile | None:
                 binding = {_LOCAL: "local", _WEAK: "weak"}.get(bind, "global")
                 result.functions[name] = replace(code, name=name, binding=binding)
                 result.aliases[name] = [n for n in names if n != name]
+
+    if result.linked:
+        # No relocations are left, so look for the addresses themselves.
+        named = {address | 1: labels for address, labels in absolute.items()}
+        result.passed.update(*(named[value] for value in constants & named.keys()))
+        result.taken |= result.passed
+        for section in sections:
+            if section[1] == 1 and section[2] & 2:  # linker scripts often put tables next to the code
+                words = memoryview(data)[section[4] : section[4] + (section[5] & ~3)].cast("I")
+                labels_here = set().union(*(named[value] for value in set(words) & named.keys()))
+                result.taken |= labels_here
+                if _VECTORS.search(text(names_index, section[0])):
+                    result.vectors |= labels_here
+                elif len(words) > 15 and words[0] & 7 == 0 and words[0] >> 28 in (1, 2) and all(
+                        word in named for word in words[1:4]):
+                    # A stack pointer and then handlers: a vector table that starts the section.
+                    table = itertools.takewhile(lambda word: not word or word in named, words[1:])
+                    result.vectors.update(*(named[word] for word in table if word))
 
     # Split-off cold paths run on their parent's frame.
     for name in [n for n in result.functions if _COLD.search(n)]:

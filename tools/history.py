@@ -10,6 +10,7 @@ out commit, and must leave its .ci and .o files there. REPO itself is untouched.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,7 +62,8 @@ def main() -> int:
                 result = subprocess.run(args.build, shell=True, cwd=current, env=env, capture_output=True, text=True)
                 if result.returncode:
                     totals["build failed"] += 1
-                    print(f"{commit[:9]} {date} build failed: {result.stderr.strip().splitlines()[:1]}")
+                    print(f"{commit[:9]} {date} build failed: {result.stderr.strip().splitlines()[:1]}", flush=True)
+                    shutil.rmtree(current)
                     continue
                 if previous:
                     try:
@@ -89,6 +91,8 @@ def main() -> int:
                             Path(args.out).mkdir(parents=True, exist_ok=True)
                             Path(args.out, f"{commit[:9]}.md").write_text(markdown(report))
                             Path(args.out, f"{commit[:9]}.json").write_text(json.dumps(as_json(report), indent=2))
+                    shutil.rmtree(previous)
+                    sys.stdout.flush()
                 previous = current
         finally:
             git(args.repo, "worktree", "remove", "--force", str(source))

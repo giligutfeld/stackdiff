@@ -151,7 +151,7 @@ def compare(base_dir, head_dir, config: Config) -> Report:
     if not config.entries:
         raise StackDiffError("the config has no [[entry]]; run 'stackdiff roots BUILD' for candidates")
     head = Analysis(load(head_dir, config), config)
-    base = Analysis(load(base_dir, config), config, older=True) if base_dir is not None else None
+    base = Analysis(load(base_dir, config), config, newer=head.build) if base_dir is not None else None
     warnings = [*head.build.warnings, *head.warnings]
     if base:
         warnings += [f"base: {w}" for w in base.build.warnings if w not in warnings]
@@ -178,7 +178,9 @@ def compare(base_dir, head_dir, config: Config) -> Report:
         if after is None:
             result.problems.append("entry point disappeared, so its budget is no longer checked")
         if result.over_budget and "budget" in config.fail_on:
-            result.problems.append(f"{after.bytes - entry.budget} bytes over budget")
+            already = before and before.bytes - entry.budget
+            result.problems.append(f"{after.bytes - entry.budget} bytes over budget" + (
+                f"; {already} over before this change" if (already or 0) > 0 else ""))
         if (result.delta or 0) > config.growth_bytes and "growth" in config.fail_on:
             result.problems.append(f"grew by {result.delta} bytes")
         if "unknown" in config.fail_on and (result.new_unknowns or (base is None and after.unknowns)):

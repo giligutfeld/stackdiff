@@ -2,6 +2,7 @@
 except for ObjectTests, which are skipped without arm-none-eabi-gcc."""
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -154,6 +155,12 @@ class UnknownTests(Case):
         self.assertEqual((entry.base.bytes, entry.head.bytes, self.kinds(entry.base), self.kinds(entry.head)), (48, 98, set(), set()))
         entry = self.entry(base, head, config)
         self.assertEqual((entry.head.bytes, self.kinds(entry.head)), (48, {"indirect"}))
+        self.assertEqual([f.unknown.kind for f in entry.new_unknowns], ["indirect"])
+
+    def test_callee_missing_from_both_builds_is_not_news(self):
+        base = self.build("b", a=ci({"main": 8, "old": 40}, "main>*"))
+        entry = self.entry(base, base, MAIN + '[assume.main]\ncalls = ["old", "gone"]\n')
+        self.assertEqual((self.kinds(entry.head), entry.new_unknowns, entry.status), ({"indirect"}, [], "unchanged"))
 
     def test_stale_assumption_warns(self):
         head = self.build("h", a=ci({"main": 8}, ""))
@@ -162,6 +169,12 @@ class UnknownTests(Case):
 
 
 class DiffTests(Case):
+    def test_budget_exceeded_before_the_change_says_so(self):
+        small, base, head = (self.build(n, a=ci({"main": size}, "")) for n, size in (("s", 40), ("b", 80), ("h", 88)))
+        config = MAIN + "budget = 64\n"
+        self.assertEqual(self.entry(head, base, config).problems, ["24 bytes over budget; 16 over before this change"])
+        self.assertEqual(self.entry(head, small, config).problems, ["24 bytes over budget"])
+
     def test_causes_explain_the_whole_delta(self):
         base = self.build("b", a=ci({"main": 16, "f": 40, "g": 30}, "main>f main>g"))
         head = self.build("h", a=ci({"main": 24, "f": 40, "g": 30, "new": 64}, "main>f main>g g>new"))
@@ -559,6 +572,32 @@ class ObjectTests(Case):
         names = [e.name for e in parse_config(config.read_text()).entries]
         self.assertEqual(names, ["main", "tick", "job", "unused"])
         self.assertEqual(config.read_text().count("overhead"), 1)
+
+    def test_init_groups_functions_of_an_image_without_relocations(self):
+        """Link-time optimisation leaves only the image, with the vector table merged into .text."""
+        source = """typedef void f(void); extern int stack; volatile int n; f *volatile started;
+            void reset(void) { for (;;) n++; } void tick_isr(void) { n++; } void worker(void) { for (;;) n--; }
+            void hook(void) { n = 3; } f *const volatile hooks[] = { hook };
+            __attribute__((section(".text.tick_isr2"))) void own(void) { started = hook; }
+            __attribute__((section(".first"), used)) f *const table[20] = { (f *)0x20001000, reset, reset, reset, tick_isr };
+            int main(void) { started = worker; hooks[0](); own(); return 0; }"""
+        script = "SECTIONS { .text 0x8000000 : { KEEP(*(.first)) *(.text*) *(.rodata*) } .data 0x20000000 : { *(.data* .bss* COMMON) } }"
+        for name, flags in (("plain", []), ("lto", ["-flto"])):
+            with self.subTest(name):
+                head = self.root / name
+                head.mkdir()
+                (head / "a.c").write_text(source)
+                (head / "a.ld").write_text(script)
+                gcc = ["arm-none-eabi-gcc", "-mcpu=cortex-m4", "-mthumb", "-Os", "-fstack-usage", "-fcallgraph-info=su", *flags]
+                subprocess.run([*gcc, "-c", "a.c"], cwd=head, check=True)
+                subprocess.run([*gcc, "-nostdlib", "-Ta.ld", "-Wl,-emain", "a.o", "-o", "app.elf"], cwd=head, check=True)
+                main(["init", str(head), "-o", str(head / "c.toml")])
+                text = (head / "c.toml").read_text()
+                groups = {part.split(":")[0].split("\n")[0]: sorted(re.findall('name = "(.*?)"', part))
+                          for part in text.split("# --- ")[1:]}
+                self.assertEqual(groups["Tasks"], ["worker"])
+                self.assertEqual(groups["Interrupt handlers"], ["reset", "tick_isr"])
+                self.assertEqual(groups["Address used in code"], ["hook"])
 
     def test_registers_saved_for_variadic_and_struct_arguments_are_counted(self):
         """GCC's own figures leave these registers out."""
